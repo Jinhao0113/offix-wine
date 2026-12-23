@@ -116,18 +116,336 @@ static void d2d_clip_stack_pop(struct d2d_clip_stack *stack)
     --stack->count;
 }
 
-static void d2d_device_context_draw(struct d2d_device_context *render_target, enum d2d_shape_type shape_type,
+static unsigned int d2d_parse_aa_mode(const WCHAR *val)
+{
+    if (!val || !val[0])
+        return D2D_AA_SHADER;
+    if (!wcsicmp(val, L"off") || !wcsicmp(val, L"none") || !wcscmp(val, L"0"))
+        return D2D_AA_OFF;
+    if (!wcsicmp(val, L"shader") || !wcscmp(val, L"1"))
+        return D2D_AA_SHADER;
+    if (!wcsicmp(val, L"msaa") || !wcsicmp(val, L"msaa4x") || !wcsicmp(val, L"4x") || !wcscmp(val, L"2"))
+        return D2D_AA_MSAA;
+    if (!wcsicmp(val, L"both") || !wcsicmp(val, L"all") || !wcscmp(val, L"3"))
+        return D2D_AA_BOTH;
+    return D2D_AA_SHADER;
+}
+
+static unsigned int d2d_load_aa_flags(void)
+{
+    WCHAR buf[64], path[MAX_PATH], app_key[MAX_PATH + 64];
+    DWORD size, len;
+    HKEY key;
+
+    len = GetEnvironmentVariableW(L"WINE_D2D_AA_MODE", buf, ARRAY_SIZE(buf));
+    if (len && len < ARRAY_SIZE(buf))
+        return d2d_parse_aa_mode(buf);
+
+    if (GetModuleFileNameW(NULL, path, ARRAY_SIZE(path)))
+    {
+        const WCHAR *exe = wcsrchr(path, '\\');
+        exe = exe ? exe + 1 : path;
+        swprintf(app_key, ARRAY_SIZE(app_key), L"Software\\Wine\\AppDefaults\\%s\\Direct2D", exe);
+        if (!RegOpenKeyExW(HKEY_CURRENT_USER, app_key, 0, KEY_READ, &key))
+        {
+            size = sizeof(buf);
+            if (!RegQueryValueExW(key, L"AntialiasMode", NULL, NULL, (BYTE *)buf, &size))
+            {
+                RegCloseKey(key);
+                buf[ARRAY_SIZE(buf) - 1] = 0;
+                return d2d_parse_aa_mode(buf);
+            }
+            RegCloseKey(key);
+        }
+    }
+
+    if (!RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Wine\\Direct2D", 0, KEY_READ, &key))
+    {
+        size = sizeof(buf);
+        if (!RegQueryValueExW(key, L"AntialiasMode", NULL, NULL, (BYTE *)buf, &size))
+        {
+            RegCloseKey(key);
+            buf[ARRAY_SIZE(buf) - 1] = 0;
+            return d2d_parse_aa_mode(buf);
+        }
+        RegCloseKey(key);
+    }
+
+    return D2D_AA_SHADER;
+}
+
+static void d2d_device_context_release_msaa_targets(struct d2d_device_context *context)
+{
+    if (context->msaa_rtv)
+        ID3D11RenderTargetView_Release(context->msaa_rtv);
+    if (context->msaa_tex)
+        ID3D11Texture2D_Release(context->msaa_tex);
+    if (context->msaa_copy_srv)
+        ID3D11ShaderResourceView_Release(context->msaa_copy_srv);
+    if (context->msaa_copy_tex)
+        ID3D11Texture2D_Release(context->msaa_copy_tex);
+    context->msaa_rtv = NULL;
+    context->msaa_tex = NULL;
+    context->msaa_copy_srv = NULL;
+    context->msaa_copy_tex = NULL;
+    context->msaa_size.width = 0;
+    context->msaa_size.height = 0;
+    context->msaa_format = DXGI_FORMAT_UNKNOWN;
+    context->msaa_target = NULL;
+    context->msaa_dirty = FALSE;
+}
+
+static void d2d_device_context_release_msaa(struct d2d_device_context *context)
+{
+    d2d_device_context_release_msaa_targets(context);
+    if (context->msaa_vs_cb)
+        ID3D11Buffer_Release(context->msaa_vs_cb);
+    if (context->msaa_ps_cb)
+        ID3D11Buffer_Release(context->msaa_ps_cb);
+    context->msaa_vs_cb = NULL;
+    context->msaa_ps_cb = NULL;
+}
+
+static void d2d_device_context_resolve_msaa(struct d2d_device_context *context)
+{
+    ID3D11DeviceContext1 *d3d_ctx;
+
+    if (!context->msaa_dirty)
+        return;
+
+    if (!context->msaa_tex || context->target.type != D2D_TARGET_BITMAP
+            || !context->target.bitmap || context->msaa_target != context->target.bitmap)
+    {
+        context->msaa_dirty = FALSE;
+        context->msaa_target = NULL;
+        return;
+    }
+
+    if (context->cs)
+        EnterCriticalSection(context->cs);
+
+    ID3D11Device1_GetImmediateContext1(context->d3d_device, &d3d_ctx);
+    ID3D11DeviceContext1_ResolveSubresource(d3d_ctx, context->target.bitmap->resource, 0,
+            (ID3D11Resource *)context->msaa_tex, 0, context->msaa_format);
+    ID3D11DeviceContext1_Release(d3d_ctx);
+
+    context->msaa_dirty = FALSE;
+    context->msaa_target = NULL;
+
+    if (context->cs)
+        LeaveCriticalSection(context->cs);
+}
+
+static BOOL d2d_device_context_ensure_msaa(struct d2d_device_context *render_target,
+        ID3D11DeviceContext1 *context, BOOL skip_seed)
+{
+    struct d2d_bitmap *bitmap = render_target->target.bitmap;
+    ID3D11Device1 *device = render_target->d3d_device;
+    D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
+    D3D11_TEXTURE2D_DESC tex_desc, msaa_desc;
+    ID3D11Texture2D *tex = NULL;
+    DXGI_FORMAT fmt;
+    UINT quality = 0;
+    HRESULT hr;
+
+    if (!(render_target->aa_flags & D2D_AA_MSAA))
+        return FALSE;
+    if (render_target->target.type != D2D_TARGET_BITMAP || !bitmap || !bitmap->rtv)
+        return FALSE;
+
+    if (FAILED(ID3D11Resource_QueryInterface(bitmap->resource, &IID_ID3D11Texture2D, (void **)&tex)))
+        return FALSE;
+    ID3D11Texture2D_GetDesc(tex, &tex_desc);
+    ID3D11Texture2D_Release(tex);
+
+    if (tex_desc.SampleDesc.Count > 1 || !tex_desc.Width || !tex_desc.Height
+            || tex_desc.Width > 8192 || tex_desc.Height > 8192)
+        return FALSE;
+
+    ID3D11RenderTargetView_GetDesc(bitmap->rtv, &rtv_desc);
+    fmt = rtv_desc.Format;
+
+    if (!render_target->msaa_tex
+            || render_target->msaa_size.width != tex_desc.Width
+            || render_target->msaa_size.height != tex_desc.Height
+            || render_target->msaa_format != fmt)
+    {
+        d2d_device_context_release_msaa_targets(render_target);
+
+        hr = ID3D11Device1_CheckMultisampleQualityLevels(device, fmt, 4, &quality);
+        if (FAILED(hr) || !quality)
+        {
+            WARN("4x MSAA unsupported for format %#x (hr %#lx, quality %u).\n", fmt, hr, quality);
+            return FALSE;
+        }
+
+        memset(&msaa_desc, 0, sizeof(msaa_desc));
+        msaa_desc.Width = tex_desc.Width;
+        msaa_desc.Height = tex_desc.Height;
+        msaa_desc.MipLevels = 1;
+        msaa_desc.ArraySize = 1;
+        msaa_desc.Format = fmt;
+        msaa_desc.SampleDesc.Count = 4;
+        msaa_desc.SampleDesc.Quality = 0;
+        msaa_desc.Usage = D3D11_USAGE_DEFAULT;
+        msaa_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+        if (FAILED(hr = ID3D11Device1_CreateTexture2D(device, &msaa_desc, NULL, &render_target->msaa_tex)))
+        {
+            WARN("Failed to create 4x MSAA texture, hr %#lx.\n", hr);
+            return FALSE;
+        }
+
+        if (FAILED(hr = ID3D11Device1_CreateRenderTargetView(device,
+                (ID3D11Resource *)render_target->msaa_tex, NULL, &render_target->msaa_rtv)))
+        {
+            WARN("Failed to create 4x MSAA RTV, hr %#lx.\n", hr);
+            d2d_device_context_release_msaa_targets(render_target);
+            return FALSE;
+        }
+
+        render_target->msaa_size.width = tex_desc.Width;
+        render_target->msaa_size.height = tex_desc.Height;
+        render_target->msaa_format = fmt;
+    }
+
+    if (!render_target->msaa_vs_cb)
+    {
+        struct d2d_vs_cb vs_init;
+        D3D11_SUBRESOURCE_DATA init_data = { &vs_init, 0, 0 };
+        D3D11_BUFFER_DESC cb_desc = { sizeof(vs_init), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+
+        memset(&vs_init, 0, sizeof(vs_init));
+        vs_init.transform_geometry._11 = 1.0f;
+        vs_init.transform_geometry._22 = 1.0f;
+        vs_init.transform_rtx.x = 1.0f;
+        vs_init.transform_rtx.z = 1.0f;
+        vs_init.transform_rtx.w = 1.0f;
+        vs_init.transform_rty.y = 1.0f;
+        vs_init.transform_rty.z = 1.0f;
+        vs_init.transform_rty.w = -1.0f;
+
+        if (FAILED(ID3D11Device1_CreateBuffer(device, &cb_desc, &init_data, &render_target->msaa_vs_cb)))
+            return FALSE;
+    }
+
+    if (!render_target->msaa_ps_cb)
+    {
+        struct d2d_ps_cb ps_init;
+        D3D11_SUBRESOURCE_DATA init_data = { &ps_init, 0, 0 };
+        D3D11_BUFFER_DESC cb_desc = { sizeof(ps_init), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+
+        memset(&ps_init, 0, sizeof(ps_init));
+        ps_init.colour_brush.type = D2D_BRUSH_TYPE_BITMAP;
+        ps_init.colour_brush.opacity = 1.0f;
+        ps_init.colour_brush.u.bitmap._11 = 0.5f;
+        ps_init.colour_brush.u.bitmap._31 = 0.5f;
+        ps_init.colour_brush.u.bitmap._22 = 0.5f;
+        ps_init.colour_brush.u.bitmap._32 = 0.5f;
+        ps_init.opacity_brush.type = D2D_BRUSH_TYPE_COUNT;
+
+        if (FAILED(ID3D11Device1_CreateBuffer(device, &cb_desc, &init_data, &render_target->msaa_ps_cb)))
+            return FALSE;
+    }
+
+    if (!render_target->msaa_dirty || render_target->msaa_target != bitmap)
+    {
+        if (!skip_seed)
+        {
+            ID3D11ShaderResourceView *srv = bitmap->srv;
+            ID3D11ShaderResourceView *null_srv = NULL;
+            ID3D11SamplerState **sampler = &render_target->sampler_states[0][0][0];
+            struct d2d_shape_resources *tri = &render_target->shape_resources[D2D_SHAPE_TYPE_TRIANGLE];
+            D3D11_RECT scissor = { 0, 0, tex_desc.Width, tex_desc.Height };
+            unsigned int offset = 0;
+
+            if (!srv)
+            {
+                if (!render_target->msaa_copy_tex)
+                {
+                    memset(&msaa_desc, 0, sizeof(msaa_desc));
+                    msaa_desc.Width = tex_desc.Width;
+                    msaa_desc.Height = tex_desc.Height;
+                    msaa_desc.MipLevels = 1;
+                    msaa_desc.ArraySize = 1;
+                    msaa_desc.Format = fmt;
+                    msaa_desc.SampleDesc.Count = 1;
+                    msaa_desc.SampleDesc.Quality = 0;
+                    msaa_desc.Usage = D3D11_USAGE_DEFAULT;
+                    msaa_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+                    if (FAILED(hr = ID3D11Device1_CreateTexture2D(device, &msaa_desc, NULL,
+                            &render_target->msaa_copy_tex)))
+                        return FALSE;
+                    if (FAILED(hr = ID3D11Device1_CreateShaderResourceView(device,
+                            (ID3D11Resource *)render_target->msaa_copy_tex, NULL,
+                            &render_target->msaa_copy_srv)))
+                    {
+                        ID3D11Texture2D_Release(render_target->msaa_copy_tex);
+                        render_target->msaa_copy_tex = NULL;
+                        return FALSE;
+                    }
+                }
+                ID3D11DeviceContext1_CopySubresourceRegion(context,
+                        (ID3D11Resource *)render_target->msaa_copy_tex, 0, 0, 0, 0,
+                        bitmap->resource, 0, NULL);
+                srv = render_target->msaa_copy_srv;
+            }
+
+            if (!*sampler)
+            {
+                D3D11_SAMPLER_DESC sd;
+                memset(&sd, 0, sizeof(sd));
+                sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+                sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+                sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+                sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+                sd.MaxLOD = D3D11_FLOAT32_MAX;
+                if (FAILED(ID3D11Device1_CreateSamplerState(device, &sd, sampler)))
+                    return FALSE;
+            }
+
+            ID3D11DeviceContext1_IASetInputLayout(context, tri->il);
+            ID3D11DeviceContext1_IASetPrimitiveTopology(context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ID3D11DeviceContext1_IASetIndexBuffer(context, render_target->ib, DXGI_FORMAT_R16_UINT, 0);
+            ID3D11DeviceContext1_IASetVertexBuffers(context, 0, 1, &render_target->vb,
+                    &render_target->vb_stride, &offset);
+            ID3D11DeviceContext1_VSSetConstantBuffers(context, 0, 1, &render_target->msaa_vs_cb);
+            ID3D11DeviceContext1_VSSetShader(context, tri->vs, NULL, 0);
+            ID3D11DeviceContext1_PSSetConstantBuffers(context, 0, 1, &render_target->msaa_ps_cb);
+            ID3D11DeviceContext1_PSSetShader(context, render_target->ps, NULL, 0);
+            ID3D11DeviceContext1_PSSetShaderResources(context, 0, 1, &srv);
+            ID3D11DeviceContext1_PSSetSamplers(context, 0, 1, sampler);
+            ID3D11DeviceContext1_RSSetScissorRects(context, 1, &scissor);
+            ID3D11DeviceContext1_RSSetState(context, render_target->rs);
+            ID3D11DeviceContext1_OMSetRenderTargets(context, 1, &render_target->msaa_rtv, NULL);
+            ID3D11DeviceContext1_OMSetBlendState(context, NULL, NULL, D3D11_DEFAULT_SAMPLE_MASK);
+            ID3D11DeviceContext1_DrawIndexed(context, 6, 0, 0);
+            ID3D11DeviceContext1_PSSetShaderResources(context, 0, 1, &null_srv);
+        }
+
+        render_target->msaa_target = bitmap;
+        render_target->msaa_dirty = TRUE;
+    }
+
+    return TRUE;
+}
+
+static void d2d_device_context_draw_ex(struct d2d_device_context *render_target, enum d2d_shape_type shape_type,
         ID3D11Buffer *ib, unsigned int index_count, ID3D11Buffer *vb, unsigned int vb_stride,
-        struct d2d_brush *brush, struct d2d_brush *opacity_brush)
+        struct d2d_brush *brush, struct d2d_brush *opacity_brush, BOOL skip_seed)
 {
     struct d2d_shape_resources *shape_resources = &render_target->shape_resources[shape_type];
     ID3DDeviceContextState *prev_state;
     ID3D11Device1 *device = render_target->d3d_device;
     ID3D11DeviceContext1 *context;
     ID3D11Buffer *vs_cb = render_target->vs_cb, *ps_cb = render_target->ps_cb;
+    ID3D11RenderTargetView *rtv;
+    ID3D11RasterizerState *rs;
     D3D11_RECT scissor_rect;
     unsigned int offset;
     D3D11_VIEWPORT vp;
+    BOOL use_msaa;
 
     vp.TopLeftX = 0;
     vp.TopLeftY = 0;
@@ -142,6 +460,12 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
     ID3D11Device1_GetImmediateContext1(device, &context);
     ID3D11DeviceContext1_SwapDeviceContextState(context, render_target->d3d_state, &prev_state);
 
+    ID3D11DeviceContext1_RSSetViewports(context, 1, &vp);
+    use_msaa = d2d_device_context_ensure_msaa(render_target, context, skip_seed);
+    rtv = use_msaa ? render_target->msaa_rtv : render_target->target.bitmap->rtv;
+    rs = (use_msaa && render_target->drawing_state.antialiasMode != D2D1_ANTIALIAS_MODE_ALIASED)
+            ? render_target->rs_msaa : render_target->rs;
+
     ID3D11DeviceContext1_IASetInputLayout(context, shape_resources->il);
     ID3D11DeviceContext1_IASetPrimitiveTopology(context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext1_IASetIndexBuffer(context, ib, DXGI_FORMAT_R16_UINT, 0);
@@ -151,7 +475,6 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
     ID3D11DeviceContext1_VSSetShader(context, shape_resources->vs, NULL, 0);
     ID3D11DeviceContext1_PSSetConstantBuffers(context, 0, 1, &ps_cb);
     ID3D11DeviceContext1_PSSetShader(context, render_target->ps, NULL, 0);
-    ID3D11DeviceContext1_RSSetViewports(context, 1, &vp);
     if (render_target->clip_stack.count)
     {
         const D2D1_RECT_F *clip_rect;
@@ -170,8 +493,8 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
         scissor_rect.bottom = render_target->pixel_size.height;
     }
     ID3D11DeviceContext1_RSSetScissorRects(context, 1, &scissor_rect);
-    ID3D11DeviceContext1_RSSetState(context, render_target->rs);
-    ID3D11DeviceContext1_OMSetRenderTargets(context, 1, &render_target->target.bitmap->rtv, NULL);
+    ID3D11DeviceContext1_RSSetState(context, rs);
+    ID3D11DeviceContext1_OMSetRenderTargets(context, 1, &rtv, NULL);
     if (brush)
     {
         ID3D11DeviceContext1_OMSetBlendState(context, render_target->bs, NULL, D3D11_DEFAULT_SAMPLE_MASK);
@@ -197,6 +520,14 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
         LeaveCriticalSection(render_target->cs);
 }
 
+static void d2d_device_context_draw(struct d2d_device_context *render_target, enum d2d_shape_type shape_type,
+        ID3D11Buffer *ib, unsigned int index_count, ID3D11Buffer *vb, unsigned int vb_stride,
+        struct d2d_brush *brush, struct d2d_brush *opacity_brush)
+{
+    d2d_device_context_draw_ex(render_target, shape_type, ib, index_count, vb, vb_stride,
+            brush, opacity_brush, FALSE);
+}
+
 static void d2d_device_context_set_error(struct d2d_device_context *context, HRESULT code)
 {
     WARN("code %#lx.\n", code);
@@ -213,6 +544,17 @@ static inline struct d2d_device_context *impl_from_IUnknown(IUnknown *iface)
 static inline struct d2d_device_context *impl_from_ID2D1DeviceContext(ID2D1DeviceContext6 *iface)
 {
     return CONTAINING_RECORD(iface, struct d2d_device_context, ID2D1DeviceContext6_iface);
+}
+
+void d2d_render_target_resolve_msaa(ID2D1DeviceContext *iface)
+{
+    ID2D1DeviceContext6 *ctx6;
+
+    if (iface && SUCCEEDED(ID2D1DeviceContext_QueryInterface(iface, &IID_ID2D1DeviceContext6, (void **)&ctx6)))
+    {
+        d2d_device_context_resolve_msaa(impl_from_ID2D1DeviceContext(ctx6));
+        ID2D1DeviceContext6_Release(ctx6);
+    }
 }
 
 static HRESULT STDMETHODCALLTYPE d2d_device_context_inner_QueryInterface(IUnknown *iface, REFIID iid, void **out)
@@ -274,8 +616,11 @@ static ULONG STDMETHODCALLTYPE d2d_device_context_inner_Release(IUnknown *iface)
         IDWriteRenderingParams_Release(context->default_text_rendering_params);
         if (context->text_rendering_params)
             IDWriteRenderingParams_Release(context->text_rendering_params);
+        d2d_device_context_release_msaa(context);
         if (context->bs)
             ID3D11BlendState_Release(context->bs);
+        if (context->rs_msaa)
+            ID3D11RasterizerState_Release(context->rs_msaa);
         ID3D11RasterizerState_Release(context->rs);
         ID3D11Buffer_Release(context->vb);
         ID3D11Buffer_Release(context->ib);
@@ -768,7 +1113,7 @@ static void STDMETHODCALLTYPE d2d_device_context_FillEllipse(ID2D1DeviceContext6
 }
 
 static HRESULT d2d_device_context_update_ps_cb(struct d2d_device_context *context,
-        struct d2d_brush *brush, struct d2d_brush *opacity_brush, BOOL outline, BOOL is_arc)
+        struct d2d_brush *brush, struct d2d_brush *opacity_brush, BOOL outline, BOOL is_arc, UINT aa_mode)
 {
     D3D11_MAPPED_SUBRESOURCE map_desc;
     ID3D11DeviceContext *d3d_context;
@@ -788,8 +1133,8 @@ static HRESULT d2d_device_context_update_ps_cb(struct d2d_device_context *contex
     cb_data = map_desc.pData;
     cb_data->outline = outline;
     cb_data->is_arc = is_arc;
-    cb_data->pad[0] = 0;
-    cb_data->pad[1] = 0;
+    cb_data->aa_mode = aa_mode;
+    cb_data->pad = 0;
     if (!d2d_brush_fill_cb(brush, context, &cb_data->colour_brush))
         WARN("Failed to initialize colour brush buffer.\n");
     if (!d2d_brush_fill_cb(opacity_brush, context, &cb_data->opacity_brush))
@@ -799,6 +1144,16 @@ static HRESULT d2d_device_context_update_ps_cb(struct d2d_device_context *contex
     ID3D11DeviceContext_Release(d3d_context);
 
     return hr;
+}
+
+static inline float d2d_context_dpi_x(const struct d2d_device_context *context)
+{
+    return context->drawing_state.unitMode == D2D1_UNIT_MODE_PIXELS ? 96.0f : context->desc.dpiX;
+}
+
+static inline float d2d_context_dpi_y(const struct d2d_device_context *context)
+{
+    return context->drawing_state.unitMode == D2D1_UNIT_MODE_PIXELS ? 96.0f : context->desc.dpiY;
 }
 
 static HRESULT d2d_device_context_update_vs_cb(struct d2d_device_context *context,
@@ -833,17 +1188,23 @@ static HRESULT d2d_device_context_update_vs_cb(struct d2d_device_context *contex
 
     w = &context->drawing_state.transform;
 
-    tmp_x = context->desc.dpiX / 96.0f;
+    tmp_x = d2d_context_dpi_x(context) / 96.0f;
     cb_data->transform_rtx.x = w->_11 * tmp_x;
     cb_data->transform_rtx.y = w->_21 * tmp_x;
     cb_data->transform_rtx.z = w->_31 * tmp_x;
     cb_data->transform_rtx.w = 2.0f / context->pixel_size.width;
 
-    tmp_y = context->desc.dpiY / 96.0f;
+    tmp_y = d2d_context_dpi_y(context) / 96.0f;
     cb_data->transform_rty.x = w->_12 * tmp_y;
     cb_data->transform_rty.y = w->_22 * tmp_y;
     cb_data->transform_rty.z = w->_32 * tmp_y;
     cb_data->transform_rty.w = -2.0f / context->pixel_size.height;
+
+    cb_data->aa_params.x = ((context->aa_flags & D2D_AA_SHADER)
+            && context->drawing_state.antialiasMode != D2D1_ANTIALIAS_MODE_ALIASED) ? 1.0f : 0.0f;
+    cb_data->aa_params.y = 0.0f;
+    cb_data->aa_params.z = 0.0f;
+    cb_data->aa_params.w = 0.0f;
 
     ID3D11DeviceContext_Unmap(d3d_context, (ID3D11Resource *)context->vs_cb, 0);
     ID3D11DeviceContext_Release(d3d_context);
@@ -865,7 +1226,9 @@ static void d2d_device_context_draw_geometry(struct d2d_device_context *render_t
         return;
     }
 
-    if (FAILED(hr = d2d_device_context_update_ps_cb(render_target, brush, NULL, TRUE, FALSE)))
+    if (FAILED(hr = d2d_device_context_update_ps_cb(render_target, brush, NULL, TRUE, FALSE,
+            ((render_target->aa_flags & D2D_AA_SHADER)
+            && render_target->drawing_state.antialiasMode != D2D1_ANTIALIAS_MODE_ALIASED) ? 2 : 0)))
     {
         WARN("Failed to update ps constant buffer, hr %#lx.\n", hr);
         return;
@@ -931,9 +1294,12 @@ static void d2d_device_context_draw_geometry(struct d2d_device_context *render_t
             return;
         }
 
-        d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_BEZIER_OUTLINE, ib,
-                3 * geometry->outline.bezier_face_count, vb,
-                sizeof(*geometry->outline.beziers), brush, NULL);
+        if (SUCCEEDED(d2d_device_context_update_ps_cb(render_target, brush, NULL, TRUE, FALSE,
+                ((render_target->aa_flags & D2D_AA_SHADER)
+                && render_target->drawing_state.antialiasMode != D2D1_ANTIALIAS_MODE_ALIASED) ? 1 : 0)))
+            d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_BEZIER_OUTLINE, ib,
+                    3 * geometry->outline.bezier_face_count, vb,
+                    sizeof(*geometry->outline.beziers), brush, NULL);
 
         ID3D11Buffer_Release(vb);
         ID3D11Buffer_Release(ib);
@@ -962,7 +1328,9 @@ static void d2d_device_context_draw_geometry(struct d2d_device_context *render_t
             return;
         }
 
-        if (SUCCEEDED(d2d_device_context_update_ps_cb(render_target, brush, NULL, TRUE, TRUE)))
+        if (SUCCEEDED(d2d_device_context_update_ps_cb(render_target, brush, NULL, TRUE, TRUE,
+                ((render_target->aa_flags & D2D_AA_SHADER)
+                && render_target->drawing_state.antialiasMode != D2D1_ANTIALIAS_MODE_ALIASED) ? 1 : 0)))
             d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_ARC_OUTLINE, ib,
                     3 * geometry->outline.arc_face_count, vb,
                     sizeof(*geometry->outline.arcs), brush, NULL);
@@ -1032,7 +1400,7 @@ static void d2d_device_context_fill_geometry(struct d2d_device_context *render_t
         return;
     }
 
-    if (FAILED(hr = d2d_device_context_update_ps_cb(render_target, brush, opacity_brush, FALSE, FALSE)))
+    if (FAILED(hr = d2d_device_context_update_ps_cb(render_target, brush, opacity_brush, FALSE, FALSE, 0)))
     {
         WARN("Failed to update ps constant buffer, hr %#lx.\n", hr);
         return;
@@ -1080,8 +1448,11 @@ static void d2d_device_context_fill_geometry(struct d2d_device_context *render_t
             return;
         }
 
-        d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_CURVE, NULL, geometry->fill.bezier_vertex_count, vb,
-                sizeof(*geometry->fill.bezier_vertices), brush, opacity_brush);
+        if (SUCCEEDED(d2d_device_context_update_ps_cb(render_target, brush, opacity_brush, FALSE, FALSE,
+                ((render_target->aa_flags & D2D_AA_SHADER)
+                && render_target->drawing_state.antialiasMode != D2D1_ANTIALIAS_MODE_ALIASED) ? 1 : 0)))
+            d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_CURVE, NULL, geometry->fill.bezier_vertex_count, vb,
+                    sizeof(*geometry->fill.bezier_vertices), brush, opacity_brush);
 
         ID3D11Buffer_Release(vb);
     }
@@ -1098,7 +1469,9 @@ static void d2d_device_context_fill_geometry(struct d2d_device_context *render_t
             return;
         }
 
-        if (SUCCEEDED(d2d_device_context_update_ps_cb(render_target, brush, opacity_brush, FALSE, TRUE)))
+        if (SUCCEEDED(d2d_device_context_update_ps_cb(render_target, brush, opacity_brush, FALSE, TRUE,
+                ((render_target->aa_flags & D2D_AA_SHADER)
+                && render_target->drawing_state.antialiasMode != D2D1_ANTIALIAS_MODE_ALIASED) ? 1 : 0)))
             d2d_device_context_draw(render_target, D2D_SHAPE_TYPE_CURVE, NULL, geometry->fill.arc_vertex_count, vb,
                     sizeof(*geometry->fill.arc_vertices), brush, opacity_brush);
 
@@ -1191,6 +1564,10 @@ static void d2d_device_context_draw_bitmap(struct d2d_device_context *context, I
 
     if (perspective_transform)
         FIXME("Perspective transform is ignored.\n");
+
+    if (context->target.type == D2D_TARGET_BITMAP
+            && unsafe_impl_from_ID2D1Bitmap(bitmap) == context->target.bitmap)
+        d2d_device_context_resolve_msaa(context);
 
     switch (context->drawing_state.unitMode)
     {
@@ -1331,7 +1708,7 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawText(ID2D1DeviceContext6 *i
                 width, height, &text_layout);
     else
         hr = IDWriteFactory_CreateGdiCompatibleTextLayout(dwrite_factory, string, string_len, text_format,
-                width, height, render_target->desc.dpiX / 96.0f, (DWRITE_MATRIX *)&render_target->drawing_state.transform,
+                width, height, d2d_context_dpi_x(render_target) / 96.0f, (DWRITE_MATRIX *)&render_target->drawing_state.transform,
                 measuring_mode == DWRITE_MEASURING_MODE_GDI_NATURAL, &text_layout);
     IDWriteFactory_Release(dwrite_factory);
     if (FAILED(hr))
@@ -1462,12 +1839,12 @@ static HRESULT d2d_device_context_get_glyph_run_analysis(struct d2d_device_conte
 
     transform = &context->drawing_state.transform;
 
-    scale_x = context->desc.dpiX / 96.0f;
+    scale_x = d2d_context_dpi_x(context) / 96.0f;
     m.m11 = transform->_11 * scale_x;
     m.m21 = transform->_21 * scale_x;
     m.dx  = transform->_31 * scale_x;
 
-    scale_y = context->desc.dpiY / 96.0f;
+    scale_y = d2d_context_dpi_y(context) / 96.0f;
     m.m12 = transform->_12 * scale_y;
     m.m22 = transform->_22 * scale_y;
     m.dy  = transform->_32 * scale_y;
@@ -1492,7 +1869,7 @@ static HRESULT d2d_device_context_get_glyph_run_analysis(struct d2d_device_conte
     return S_OK;
 }
 
-static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *context,
+static BOOL d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *context,
         D2D1_POINT_2F baseline_origin, const DWRITE_GLYPH_RUN *glyph_run, ID2D1Brush *brush,
         DWRITE_RENDERING_MODE rendering_mode, DWRITE_MEASURING_MODE measuring_mode,
         DWRITE_TEXT_ANTIALIAS_MODE antialias_mode)
@@ -1505,11 +1882,13 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
     DWRITE_TEXTURE_TYPE texture_type;
     D2D1_BRUSH_PROPERTIES brush_desc;
     D2D1_MATRIX_3X2_F *transform, m;
-    void *opacity_values = NULL;
+    BYTE *opacity_values = NULL;
+    BYTE *ct_values = NULL;
     size_t opacity_values_size;
     D2D1_SIZE_U bitmap_size;
     float scale_x, scale_y;
     D2D1_RECT_F run_rect;
+    BOOL ret = FALSE;
     RECT bounds;
     HRESULT hr;
 
@@ -1518,7 +1897,7 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
     if (FAILED(hr))
     {
         ERR("Failed to create glyph run analysis, hr %#lx.\n", hr);
-        return;
+        return FALSE;
     }
 
     if (FAILED(hr = IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(analysis, texture_type, &bounds)))
@@ -1531,19 +1910,44 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
     if (!bitmap_size.width || !bitmap_size.height)
     {
         /* Empty run, nothing to do. */
+        ret = TRUE;
         goto done;
     }
 
-    if (texture_type == DWRITE_TEXTURE_CLEARTYPE_3x1)
-        bitmap_size.width *= 3;
+    opacity_values_size = (size_t)bitmap_size.height * bitmap_size.width;
     if (!(opacity_values = calloc(bitmap_size.height, bitmap_size.width)))
     {
         ERR("Failed to allocate opacity values.\n");
         goto done;
     }
-    opacity_values_size = bitmap_size.height * bitmap_size.width;
 
-    if (FAILED(hr = IDWriteGlyphRunAnalysis_CreateAlphaTexture(analysis,
+    if (texture_type == DWRITE_TEXTURE_CLEARTYPE_3x1)
+    {
+        size_t ct_size = opacity_values_size * 3;
+        UINT32 x, y;
+
+        /* Downsample 3x1 ClearType subpixel coverage into 1x 256-level grayscale
+         * instead of uploading a 3x-wide A8 texture with dpiX * 3.0f. */
+        if (!(ct_values = calloc(1, ct_size)))
+        {
+            ERR("Failed to allocate ClearType staging buffer.\n");
+            goto done;
+        }
+        if (FAILED(hr = IDWriteGlyphRunAnalysis_CreateAlphaTexture(analysis,
+                texture_type, &bounds, ct_values, ct_size)))
+        {
+            ERR("Failed to create alpha texture, hr %#lx.\n", hr);
+            goto done;
+        }
+        for (y = 0; y < bitmap_size.height; ++y)
+        {
+            const BYTE *src = ct_values + (size_t)y * bitmap_size.width * 3;
+            BYTE *dst = opacity_values + (size_t)y * bitmap_size.width;
+            for (x = 0; x < bitmap_size.width; ++x)
+                dst[x] = (BYTE)((src[3 * x] + src[3 * x + 1] + src[3 * x + 2] + 1) / 3);
+        }
+    }
+    else if (FAILED(hr = IDWriteGlyphRunAnalysis_CreateAlphaTexture(analysis,
             texture_type, &bounds, opacity_values, opacity_values_size)))
     {
         ERR("Failed to create alpha texture, hr %#lx.\n", hr);
@@ -1552,10 +1956,8 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
 
     bitmap_desc.pixelFormat.format = DXGI_FORMAT_A8_UNORM;
     bitmap_desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
-    bitmap_desc.dpiX = context->desc.dpiX;
-    if (texture_type == DWRITE_TEXTURE_CLEARTYPE_3x1)
-        bitmap_desc.dpiX *= 3.0f;
-    bitmap_desc.dpiY = context->desc.dpiY;
+    bitmap_desc.dpiX = d2d_context_dpi_x(context);
+    bitmap_desc.dpiY = d2d_context_dpi_y(context);
     if (FAILED(hr = d2d_device_context_CreateBitmap(&context->ID2D1DeviceContext6_iface,
             bitmap_size, opacity_values, bitmap_size.width, &bitmap_desc, &opacity_bitmap)))
     {
@@ -1563,8 +1965,8 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
         goto done;
     }
 
-    scale_x = context->desc.dpiX / 96.0f;
-    scale_y = context->desc.dpiY / 96.0f;
+    scale_x = d2d_context_dpi_x(context) / 96.0f;
+    scale_y = d2d_context_dpi_y(context) / 96.0f;
     d2d_rect_set(&run_rect, bounds.left / scale_x, bounds.top / scale_y,
             bounds.right / scale_x, bounds.bottom / scale_y);
 
@@ -1594,6 +1996,7 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
     d2d_device_context_fill_geometry(context, unsafe_impl_from_ID2D1Geometry((ID2D1Geometry *)geometry),
             unsafe_impl_from_ID2D1Brush(brush), unsafe_impl_from_ID2D1Brush((ID2D1Brush *)opacity_brush));
     *transform = m;
+    ret = TRUE;
 
 done:
     if (geometry)
@@ -1602,8 +2005,10 @@ done:
         ID2D1BitmapBrush_Release(opacity_brush);
     if (opacity_bitmap)
         ID2D1Bitmap_Release(opacity_bitmap);
+    free(ct_values);
     free(opacity_values);
     IDWriteGlyphRunAnalysis_Release(analysis);
+    return ret;
 }
 
 static HRESULT d2d_device_context_get_text_rendering_mode(struct d2d_device_context *context,
@@ -1652,12 +2057,10 @@ static HRESULT d2d_device_context_get_text_rendering_mode(struct d2d_device_cont
     switch (context->drawing_state.textAntialiasMode)
     {
         case D2D1_TEXT_ANTIALIAS_MODE_DEFAULT:
-            if (IDWriteRenderingParams_GetClearTypeLevel(rendering_params) > 0.0f)
-                *antialias_mode = DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE;
-            break;
-
         case D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE:
-            *antialias_mode = DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE;
+            /* Wine d2d1 lacks an RGB subpixel blending shader; use smooth 1x
+             * 256-level grayscale masks instead of 3x ClearType resampling. */
+            *antialias_mode = DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE;
             break;
 
         case D2D1_TEXT_ANTIALIAS_MODE_ALIASED:
@@ -1671,7 +2074,7 @@ static HRESULT d2d_device_context_get_text_rendering_mode(struct d2d_device_cont
     if (*rendering_mode == DWRITE_RENDERING_MODE_DEFAULT)
     {
         if (FAILED(hr = IDWriteFontFace_GetRecommendedRenderingMode(glyph_run->fontFace, glyph_run->fontEmSize,
-                max(context->desc.dpiX, context->desc.dpiY) / 96.0f,
+                max(d2d_context_dpi_x(context), d2d_context_dpi_y(context)) / 96.0f,
                 measuring_mode, rendering_params, rendering_mode)))
         {
             ERR("Failed to get recommended rendering mode, hr %#lx.\n", hr);
@@ -1714,7 +2117,18 @@ static void d2d_device_context_draw_glyph_run(struct d2d_device_context *context
     }
 
     if (rendering_mode == DWRITE_RENDERING_MODE_OUTLINE)
-        d2d_device_context_draw_glyph_run_outline(context, baseline_origin, glyph_run, brush);
+    {
+        const D2D1_MATRIX_3X2_F *w = &context->drawing_state.transform;
+        float sx = hypotf(w->_11, w->_12) * (d2d_context_dpi_x(context) / 96.0f);
+        float sy = hypotf(w->_21, w->_22) * (d2d_context_dpi_y(context) / 96.0f);
+        float eff_ppem = glyph_run->fontEmSize * max(sx, sy);
+
+        if (!(eff_ppem > 0.0f && eff_ppem <= 320.0f
+                && d2d_device_context_draw_glyph_run_bitmap(context, baseline_origin, glyph_run, brush,
+                    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, measuring_mode,
+                    DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE)))
+            d2d_device_context_draw_glyph_run_outline(context, baseline_origin, glyph_run, brush);
+    }
     else
         d2d_device_context_draw_glyph_run_bitmap(context, baseline_origin, glyph_run, brush,
                 rendering_mode, measuring_mode, antialias_mode);
@@ -1883,6 +2297,7 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_Flush(ID2D1DeviceContext6 *i
 
     FIXME("iface %p, tag1 %p, tag2 %p stub!\n", iface, tag1, tag2);
 
+    d2d_device_context_resolve_msaa(context);
     if (context->ops && context->ops->device_context_present)
         context->ops->device_context_present(context->outer_unknown);
 
@@ -1953,19 +2368,23 @@ static void STDMETHODCALLTYPE d2d_device_context_PushAxisAlignedClip(ID2D1Device
     if (antialias_mode != D2D1_ANTIALIAS_MODE_ALIASED)
         FIXME("Ignoring antialias_mode %#x.\n", antialias_mode);
 
-    x_scale = context->desc.dpiX / 96.0f;
-    y_scale = context->desc.dpiY / 96.0f;
-    d2d_point_transform(&point, &context->drawing_state.transform,
-            clip_rect->left * x_scale, clip_rect->top * y_scale);
+    x_scale = d2d_context_dpi_x(context) / 96.0f;
+    y_scale = d2d_context_dpi_y(context) / 96.0f;
+    d2d_point_transform(&point, &context->drawing_state.transform, clip_rect->left, clip_rect->top);
+    point.x *= x_scale;
+    point.y *= y_scale;
     d2d_rect_set(&transformed_rect, point.x, point.y, point.x, point.y);
-    d2d_point_transform(&point, &context->drawing_state.transform,
-            clip_rect->left * x_scale, clip_rect->bottom * y_scale);
+    d2d_point_transform(&point, &context->drawing_state.transform, clip_rect->left, clip_rect->bottom);
+    point.x *= x_scale;
+    point.y *= y_scale;
     d2d_rect_expand(&transformed_rect, &point);
-    d2d_point_transform(&point, &context->drawing_state.transform,
-            clip_rect->right * x_scale, clip_rect->top * y_scale);
+    d2d_point_transform(&point, &context->drawing_state.transform, clip_rect->right, clip_rect->top);
+    point.x *= x_scale;
+    point.y *= y_scale;
     d2d_rect_expand(&transformed_rect, &point);
-    d2d_point_transform(&point, &context->drawing_state.transform,
-            clip_rect->right * x_scale, clip_rect->bottom * y_scale);
+    d2d_point_transform(&point, &context->drawing_state.transform, clip_rect->right, clip_rect->bottom);
+    point.x *= x_scale;
+    point.y *= y_scale;
     d2d_rect_expand(&transformed_rect, &point);
 
     if (!d2d_clip_stack_push(&context->clip_stack, &transformed_rect))
@@ -2066,8 +2485,8 @@ static void STDMETHODCALLTYPE d2d_device_context_Clear(ID2D1DeviceContext6 *ifac
     ID3D11DeviceContext_Unmap(d3d_context, (ID3D11Resource *)context->ps_cb, 0);
     ID3D11DeviceContext_Release(d3d_context);
 
-    d2d_device_context_draw(context, D2D_SHAPE_TYPE_TRIANGLE, context->ib, 6,
-            context->vb, context->vb_stride, NULL, NULL);
+    d2d_device_context_draw_ex(context, D2D_SHAPE_TYPE_TRIANGLE, context->ib, 6,
+            context->vb, context->vb_stride, NULL, NULL, context->clip_stack.count == 0);
 }
 
 static void STDMETHODCALLTYPE d2d_device_context_BeginDraw(ID2D1DeviceContext6 *iface)
@@ -2092,8 +2511,13 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_EndDraw(ID2D1DeviceContext6 
 
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
     {
-        FIXME("Unimplemented for command list target.\n");
-        return E_NOTIMPL;
+        if (tag1)
+            *tag1 = context->error.tag1;
+        if (tag2)
+            *tag2 = context->error.tag2;
+        if (context->target.command_list->state == D2D_COMMAND_LIST_STATE_ERROR)
+            return FAILED(context->error.code) ? context->error.code : D2DERR_WRONG_STATE;
+        return context->error.code;
     }
 
     if (tag1)
@@ -2101,6 +2525,7 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_EndDraw(ID2D1DeviceContext6 
     if (tag2)
         *tag2 = context->error.tag2;
 
+    d2d_device_context_resolve_msaa(context);
     if (context->ops && context->ops->device_context_present)
     {
         if (FAILED(hr = context->ops->device_context_present(context->outer_unknown)))
@@ -2537,8 +2962,8 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_GetGlyphRunWorldBounds(ID2D1
 
         if (SUCCEEDED(hr = IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(analysis, texture_type, &rect)))
         {
-            scale_x = context->desc.dpiX / 96.0f;
-            scale_y = context->desc.dpiY / 96.0f;
+            scale_x = d2d_context_dpi_x(context) / 96.0f;
+            scale_y = d2d_context_dpi_y(context) / 96.0f;
             d2d_rect_set(bounds, rect.left / scale_x, rect.top / scale_y,
                     rect.right / scale_x, rect.bottom / scale_y);
         }
@@ -2564,6 +2989,7 @@ static void d2d_device_context_reset_target(struct d2d_device_context *context)
     if (!context->target.object)
         return;
 
+    d2d_device_context_resolve_msaa(context);
     IUnknown_Release(context->target.object);
     memset(&context->target, 0, sizeof(context->target));
 
@@ -2733,16 +3159,422 @@ static void STDMETHODCALLTYPE d2d_device_context_ID2D1DeviceContext_DrawGlyphRun
     d2d_device_context_draw_glyph_run(context, baseline_origin, glyph_run, glyph_run_desc, brush, measuring_mode);
 }
 
+struct d2d_command_list_playback_sink
+{
+    ID2D1CommandSink ID2D1CommandSink_iface;
+    struct d2d_device_context *context;
+    D2D1_MATRIX_3X2_F base_transform;
+    D2D1_MATRIX_3X2_F cmd_transform;
+    D2D1_UNIT_MODE saved_unit_mode;
+    D2D1_UNIT_MODE cmd_unit_mode;
+    unsigned int depth;
+    float opacity_scale;
+    float layer_opacity_stack[32];
+    BOOL layer_clipped_stack[32];
+    unsigned int layer_depth;
+};
+
 static void STDMETHODCALLTYPE d2d_device_context_DrawImage(ID2D1DeviceContext6 *iface, ID2D1Image *image,
         const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode,
-        D2D1_COMPOSITE_MODE composite_mode)
+        D2D1_COMPOSITE_MODE composite_mode);
+static void d2d_device_context_draw_image_internal(ID2D1DeviceContext6 *iface, ID2D1Image *image,
+        const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode,
+        D2D1_COMPOSITE_MODE composite_mode, unsigned int depth, float opacity_scale);
+static void STDMETHODCALLTYPE d2d_device_context_DrawGdiMetafile(ID2D1DeviceContext6 *iface,
+        ID2D1GdiMetafile *metafile, const D2D1_POINT_2F *target_offset);
+static void STDMETHODCALLTYPE d2d_device_context_ID2D1DeviceContext_DrawBitmap(ID2D1DeviceContext6 *iface,
+        ID2D1Bitmap *bitmap, const D2D1_RECT_F *dst_rect, float opacity, D2D1_INTERPOLATION_MODE interpolation_mode,
+        const D2D1_RECT_F *src_rect, const D2D1_MATRIX_4X4_F *perspective_transform);
+static void STDMETHODCALLTYPE d2d_device_context_ID2D1DeviceContext_PushLayer(ID2D1DeviceContext6 *iface,
+        const D2D1_LAYER_PARAMETERS1 *layer_parameters, ID2D1Layer *layer);
+static void STDMETHODCALLTYPE d2d_device_context_ID2D1DeviceContext_FillOpacityMask(ID2D1DeviceContext6 *iface,
+        ID2D1Bitmap *mask, ID2D1Brush *brush, const D2D1_RECT_F *dst_rect, const D2D1_RECT_F *src_rect);
+
+static inline struct d2d_command_list_playback_sink *impl_from_ID2D1CommandSink(ID2D1CommandSink *iface)
+{
+    return CONTAINING_RECORD(iface, struct d2d_command_list_playback_sink, ID2D1CommandSink_iface);
+}
+
+static void d2d_command_list_sink_apply_transform(struct d2d_command_list_playback_sink *sink)
+{
+    D2D1_MATRIX_3X2_F adjusted = sink->base_transform;
+    D2D1_MATRIX_3X2_F eff = sink->cmd_transform;
+
+    if (sink->cmd_unit_mode != sink->saved_unit_mode)
+    {
+        float saved_sx = sink->saved_unit_mode == D2D1_UNIT_MODE_PIXELS ? 1.0f : sink->context->desc.dpiX / 96.0f;
+        float saved_sy = sink->saved_unit_mode == D2D1_UNIT_MODE_PIXELS ? 1.0f : sink->context->desc.dpiY / 96.0f;
+        float cmd_sx = sink->cmd_unit_mode == D2D1_UNIT_MODE_PIXELS ? 1.0f : sink->context->desc.dpiX / 96.0f;
+        float cmd_sy = sink->cmd_unit_mode == D2D1_UNIT_MODE_PIXELS ? 1.0f : sink->context->desc.dpiY / 96.0f;
+
+        adjusted._31 *= saved_sx / cmd_sx;
+        adjusted._32 *= saved_sy / cmd_sy;
+    }
+
+    d2d_matrix_multiply(&eff, &adjusted);
+    sink->context->drawing_state.unitMode = sink->cmd_unit_mode;
+    d2d_device_context_SetTransform(&sink->context->ID2D1DeviceContext6_iface, &eff);
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_QueryInterface(ID2D1CommandSink *iface, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_ID2D1CommandSink) || IsEqualGUID(iid, &IID_IUnknown))
+    {
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE d2d_cl_sink_AddRef(ID2D1CommandSink *iface)
+{
+    return 1;
+}
+
+static ULONG STDMETHODCALLTYPE d2d_cl_sink_Release(ID2D1CommandSink *iface)
+{
+    return 1;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_BeginDraw(ID2D1CommandSink *iface)
+{
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_EndDraw(ID2D1CommandSink *iface)
+{
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_SetAntialiasMode(ID2D1CommandSink *iface, D2D1_ANTIALIAS_MODE mode)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    d2d_device_context_SetAntialiasMode(&sink->context->ID2D1DeviceContext6_iface, mode);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_SetTags(ID2D1CommandSink *iface, D2D1_TAG tag1, D2D1_TAG tag2)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    d2d_device_context_SetTags(&sink->context->ID2D1DeviceContext6_iface, tag1, tag2);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_SetTextAntialiasMode(ID2D1CommandSink *iface,
+        D2D1_TEXT_ANTIALIAS_MODE mode)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    d2d_device_context_SetTextAntialiasMode(&sink->context->ID2D1DeviceContext6_iface, mode);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_SetTextRenderingParams(ID2D1CommandSink *iface,
+        IDWriteRenderingParams *params)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    d2d_device_context_SetTextRenderingParams(&sink->context->ID2D1DeviceContext6_iface, params);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_SetTransform(ID2D1CommandSink *iface,
+        const D2D1_MATRIX_3X2_F *transform)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    sink->cmd_transform = *transform;
+    d2d_command_list_sink_apply_transform(sink);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_SetPrimitiveBlend(ID2D1CommandSink *iface,
+        D2D1_PRIMITIVE_BLEND primitive_blend)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    d2d_device_context_SetPrimitiveBlend(&sink->context->ID2D1DeviceContext6_iface, primitive_blend);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_SetUnitMode(ID2D1CommandSink *iface, D2D1_UNIT_MODE unit_mode)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    sink->cmd_unit_mode = unit_mode;
+    d2d_command_list_sink_apply_transform(sink);
+    return S_OK;
+}
+
+static float d2d_cl_sink_push_brush_opacity(struct d2d_command_list_playback_sink *sink, ID2D1Brush *brush)
+{
+    float saved;
+
+    if (!brush || sink->opacity_scale >= 0.999f)
+        return -1.0f;
+
+    saved = ID2D1Brush_GetOpacity(brush);
+    ID2D1Brush_SetOpacity(brush, saved * sink->opacity_scale);
+    return saved;
+}
+
+static void d2d_cl_sink_pop_brush_opacity(ID2D1Brush *brush, float saved)
+{
+    if (brush && saved >= 0.0f)
+        ID2D1Brush_SetOpacity(brush, saved);
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_Clear(ID2D1CommandSink *iface, const D2D1_COLOR_F *color)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    ID2D1DeviceContext6 *ctx = &sink->context->ID2D1DeviceContext6_iface;
+    D2D1_MATRIX_3X2_F saved_transform, identity = { { { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f } } };
+    ID2D1SolidColorBrush *brush = NULL;
+    D2D1_COLOR_F c;
+    D2D1_RECT_F rect;
+    float sx, sy;
+
+    if (!color || color->a <= 0.0f)
+        return S_OK;
+
+    saved_transform = sink->context->drawing_state.transform;
+    sx = sink->context->drawing_state.unitMode == D2D1_UNIT_MODE_PIXELS ? 1.0f : d2d_context_dpi_x(sink->context) / 96.0f;
+    sy = sink->context->drawing_state.unitMode == D2D1_UNIT_MODE_PIXELS ? 1.0f : d2d_context_dpi_y(sink->context) / 96.0f;
+    rect.left = 0.0f;
+    rect.top = 0.0f;
+    rect.right = sink->context->pixel_size.width / sx;
+    rect.bottom = sink->context->pixel_size.height / sy;
+    c = *color;
+    c.a *= sink->opacity_scale;
+
+    d2d_device_context_SetTransform(ctx, &identity);
+    if (SUCCEEDED(d2d_device_context_CreateSolidColorBrush(ctx, &c, NULL, &brush)))
+    {
+        d2d_device_context_FillRectangle(ctx, &rect, (ID2D1Brush *)brush);
+        ID2D1SolidColorBrush_Release(brush);
+    }
+    d2d_device_context_SetTransform(ctx, &saved_transform);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_DrawGlyphRun(ID2D1CommandSink *iface, D2D1_POINT_2F origin,
+        const DWRITE_GLYPH_RUN *glyph_run, const DWRITE_GLYPH_RUN_DESCRIPTION *glyph_run_desc,
+        ID2D1Brush *brush, DWRITE_MEASURING_MODE measuring_mode)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    float saved = d2d_cl_sink_push_brush_opacity(sink, brush);
+    d2d_device_context_ID2D1DeviceContext_DrawGlyphRun(&sink->context->ID2D1DeviceContext6_iface,
+            origin, glyph_run, glyph_run_desc, brush, measuring_mode);
+    d2d_cl_sink_pop_brush_opacity(brush, saved);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_DrawLine(ID2D1CommandSink *iface, D2D1_POINT_2F p0, D2D1_POINT_2F p1,
+        ID2D1Brush *brush, float stroke_width, ID2D1StrokeStyle *stroke_style)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    float saved = d2d_cl_sink_push_brush_opacity(sink, brush);
+    d2d_device_context_DrawLine(&sink->context->ID2D1DeviceContext6_iface, p0, p1, brush, stroke_width, stroke_style);
+    d2d_cl_sink_pop_brush_opacity(brush, saved);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_DrawGeometry(ID2D1CommandSink *iface, ID2D1Geometry *geometry,
+        ID2D1Brush *brush, float stroke_width, ID2D1StrokeStyle *stroke_style)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    float saved = d2d_cl_sink_push_brush_opacity(sink, brush);
+    d2d_device_context_DrawGeometry(&sink->context->ID2D1DeviceContext6_iface,
+            geometry, brush, stroke_width, stroke_style);
+    d2d_cl_sink_pop_brush_opacity(brush, saved);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_DrawRectangle(ID2D1CommandSink *iface, const D2D1_RECT_F *rect,
+        ID2D1Brush *brush, float stroke_width, ID2D1StrokeStyle *stroke_style)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    float saved = d2d_cl_sink_push_brush_opacity(sink, brush);
+    d2d_device_context_DrawRectangle(&sink->context->ID2D1DeviceContext6_iface,
+            rect, brush, stroke_width, stroke_style);
+    d2d_cl_sink_pop_brush_opacity(brush, saved);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_DrawBitmap(ID2D1CommandSink *iface, ID2D1Bitmap *bitmap,
+        const D2D1_RECT_F *dst_rect, float opacity, D2D1_INTERPOLATION_MODE interpolation_mode,
+        const D2D1_RECT_F *src_rect, const D2D1_MATRIX_4X4_F *perspective_transform)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    d2d_device_context_ID2D1DeviceContext_DrawBitmap(&sink->context->ID2D1DeviceContext6_iface,
+            bitmap, dst_rect, opacity * sink->opacity_scale, interpolation_mode, src_rect, perspective_transform);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_DrawImage(ID2D1CommandSink *iface, ID2D1Image *image,
+        const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect,
+        D2D1_INTERPOLATION_MODE interpolation_mode, D2D1_COMPOSITE_MODE composite_mode)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    d2d_device_context_draw_image_internal(&sink->context->ID2D1DeviceContext6_iface,
+            image, target_offset, image_rect, interpolation_mode, composite_mode,
+            sink->depth + 1, sink->opacity_scale);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_DrawGdiMetafile(ID2D1CommandSink *iface,
+        ID2D1GdiMetafile *metafile, const D2D1_POINT_2F *target_offset)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    d2d_device_context_DrawGdiMetafile(&sink->context->ID2D1DeviceContext6_iface, metafile, target_offset);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_FillMesh(ID2D1CommandSink *iface, ID2D1Mesh *mesh, ID2D1Brush *brush)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    float saved = d2d_cl_sink_push_brush_opacity(sink, brush);
+    d2d_device_context_FillMesh(&sink->context->ID2D1DeviceContext6_iface, mesh, brush);
+    d2d_cl_sink_pop_brush_opacity(brush, saved);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_FillOpacityMask(ID2D1CommandSink *iface, ID2D1Bitmap *bitmap,
+        ID2D1Brush *brush, const D2D1_RECT_F *dst_rect, const D2D1_RECT_F *src_rect)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    float saved = d2d_cl_sink_push_brush_opacity(sink, brush);
+    d2d_device_context_ID2D1DeviceContext_FillOpacityMask(&sink->context->ID2D1DeviceContext6_iface,
+            bitmap, brush, dst_rect, src_rect);
+    d2d_cl_sink_pop_brush_opacity(brush, saved);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_FillGeometry(ID2D1CommandSink *iface, ID2D1Geometry *geometry,
+        ID2D1Brush *brush, ID2D1Brush *opacity_brush)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    float saved = d2d_cl_sink_push_brush_opacity(sink, brush);
+    d2d_device_context_FillGeometry(&sink->context->ID2D1DeviceContext6_iface, geometry, brush, opacity_brush);
+    d2d_cl_sink_pop_brush_opacity(brush, saved);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_FillRectangle(ID2D1CommandSink *iface, const D2D1_RECT_F *rect,
+        ID2D1Brush *brush)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    float saved = d2d_cl_sink_push_brush_opacity(sink, brush);
+    d2d_device_context_FillRectangle(&sink->context->ID2D1DeviceContext6_iface, rect, brush);
+    d2d_cl_sink_pop_brush_opacity(brush, saved);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_PushAxisAlignedClip(ID2D1CommandSink *iface,
+        const D2D1_RECT_F *clip_rect, D2D1_ANTIALIAS_MODE antialias_mode)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    d2d_device_context_PushAxisAlignedClip(&sink->context->ID2D1DeviceContext6_iface, clip_rect, antialias_mode);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_PushLayer(ID2D1CommandSink *iface,
+        const D2D1_LAYER_PARAMETERS1 *layer_parameters, ID2D1Layer *layer)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    BOOL clipped = FALSE;
+
+    if (sink->layer_depth < ARRAY_SIZE(sink->layer_opacity_stack))
+    {
+        sink->layer_opacity_stack[sink->layer_depth] = sink->opacity_scale;
+        if (layer_parameters)
+        {
+            float op = layer_parameters->opacity;
+            D2D1_RECT_F b = layer_parameters->contentBounds;
+
+            if (op < 0.0f) op = 0.0f;
+            if (op > 1.0f) op = 1.0f;
+            sink->opacity_scale *= op;
+
+            if (fabsf(b.left) < 1e6f && fabsf(b.top) < 1e6f
+                    && fabsf(b.right) < 1e6f && fabsf(b.bottom) < 1e6f
+                    && b.right > b.left && b.bottom > b.top)
+            {
+                d2d_device_context_PushAxisAlignedClip(&sink->context->ID2D1DeviceContext6_iface,
+                        &b, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                clipped = TRUE;
+            }
+        }
+        sink->layer_clipped_stack[sink->layer_depth] = clipped;
+        sink->layer_depth++;
+    }
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_PopAxisAlignedClip(ID2D1CommandSink *iface)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+    d2d_device_context_PopAxisAlignedClip(&sink->context->ID2D1DeviceContext6_iface);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_cl_sink_PopLayer(ID2D1CommandSink *iface)
+{
+    struct d2d_command_list_playback_sink *sink = impl_from_ID2D1CommandSink(iface);
+
+    if (sink->layer_depth > 0)
+    {
+        sink->layer_depth--;
+        sink->opacity_scale = sink->layer_opacity_stack[sink->layer_depth];
+        if (sink->layer_clipped_stack[sink->layer_depth])
+            d2d_device_context_PopAxisAlignedClip(&sink->context->ID2D1DeviceContext6_iface);
+    }
+    return S_OK;
+}
+
+static const ID2D1CommandSinkVtbl d2d_cl_sink_vtbl =
+{
+    d2d_cl_sink_QueryInterface,
+    d2d_cl_sink_AddRef,
+    d2d_cl_sink_Release,
+    d2d_cl_sink_BeginDraw,
+    d2d_cl_sink_EndDraw,
+    d2d_cl_sink_SetAntialiasMode,
+    d2d_cl_sink_SetTags,
+    d2d_cl_sink_SetTextAntialiasMode,
+    d2d_cl_sink_SetTextRenderingParams,
+    d2d_cl_sink_SetTransform,
+    d2d_cl_sink_SetPrimitiveBlend,
+    d2d_cl_sink_SetUnitMode,
+    d2d_cl_sink_Clear,
+    d2d_cl_sink_DrawGlyphRun,
+    d2d_cl_sink_DrawLine,
+    d2d_cl_sink_DrawGeometry,
+    d2d_cl_sink_DrawRectangle,
+    d2d_cl_sink_DrawBitmap,
+    d2d_cl_sink_DrawImage,
+    d2d_cl_sink_DrawGdiMetafile,
+    d2d_cl_sink_FillMesh,
+    d2d_cl_sink_FillOpacityMask,
+    d2d_cl_sink_FillGeometry,
+    d2d_cl_sink_FillRectangle,
+    d2d_cl_sink_PushAxisAlignedClip,
+    d2d_cl_sink_PushLayer,
+    d2d_cl_sink_PopAxisAlignedClip,
+    d2d_cl_sink_PopLayer,
+};
+
+static void d2d_device_context_draw_image_internal(ID2D1DeviceContext6 *iface, ID2D1Image *image,
+        const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode,
+        D2D1_COMPOSITE_MODE composite_mode, unsigned int depth, float opacity_scale)
 {
     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
+    ID2D1CommandList *command_list;
+    ID2D1Effect *effect;
     ID2D1Bitmap *bitmap;
 
-    TRACE("iface %p, image %p, target_offset %s, image_rect %s, interpolation_mode %#x, composite_mode %#x.\n",
+    TRACE("iface %p, image %p, target_offset %s, image_rect %s, interpolation_mode %#x, composite_mode %#x, depth %u, opacity %g.\n",
             iface, image, debug_d2d_point_2f(target_offset), debug_d2d_rect_f(image_rect),
-            interpolation_mode, composite_mode);
+            interpolation_mode, composite_mode, depth, opacity_scale);
+
+    if (!image || depth > 32 || opacity_scale <= 0.0005f)
+        return;
 
     if (FAILED(context->error.code))
         return;
@@ -2765,13 +3597,334 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawImage(ID2D1DeviceContext6 *
 
     if (SUCCEEDED(ID2D1Image_QueryInterface(image, &IID_ID2D1Bitmap, (void **)&bitmap)))
     {
-        d2d_device_context_draw_bitmap(context, bitmap, NULL, 1.0f, interpolation_mode, image_rect, target_offset, NULL);
+        d2d_device_context_draw_bitmap(context, bitmap, NULL, opacity_scale, interpolation_mode, image_rect, target_offset, NULL);
 
         ID2D1Bitmap_Release(bitmap);
         return;
     }
 
+    if (SUCCEEDED(ID2D1Image_QueryInterface(image, &IID_ID2D1CommandList, (void **)&command_list)))
+    {
+        D2D1_DRAWING_STATE_DESCRIPTION1 saved_state = context->drawing_state;
+        IDWriteRenderingParams *saved_text_params = context->text_rendering_params;
+        size_t saved_clip_count = context->clip_stack.count;
+        struct d2d_command_list_playback_sink sink;
+        float dx = (target_offset ? target_offset->x : 0.0f) - (image_rect ? image_rect->left : 0.0f);
+        float dy = (target_offset ? target_offset->y : 0.0f) - (image_rect ? image_rect->top : 0.0f);
+        HRESULT hr;
+
+        if (saved_text_params)
+            IDWriteRenderingParams_AddRef(saved_text_params);
+
+        sink.ID2D1CommandSink_iface.lpVtbl = &d2d_cl_sink_vtbl;
+        sink.context = context;
+        sink.base_transform._11 = 1.0f;
+        sink.base_transform._12 = 0.0f;
+        sink.base_transform._21 = 0.0f;
+        sink.base_transform._22 = 1.0f;
+        sink.base_transform._31 = dx;
+        sink.base_transform._32 = dy;
+        d2d_matrix_multiply(&sink.base_transform, &saved_state.transform);
+        sink.cmd_transform._11 = 1.0f;
+        sink.cmd_transform._12 = 0.0f;
+        sink.cmd_transform._21 = 0.0f;
+        sink.cmd_transform._22 = 1.0f;
+        sink.cmd_transform._31 = 0.0f;
+        sink.cmd_transform._32 = 0.0f;
+        sink.saved_unit_mode = saved_state.unitMode;
+        sink.cmd_unit_mode = saved_state.unitMode;
+        sink.depth = depth;
+        sink.opacity_scale = opacity_scale;
+        sink.layer_depth = 0;
+
+        if (image_rect)
+        {
+            context->drawing_state.transform = sink.base_transform;
+            d2d_device_context_PushAxisAlignedClip(iface, image_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+
+        d2d_command_list_sink_apply_transform(&sink);
+        hr = ID2D1CommandList_Stream(command_list, &sink.ID2D1CommandSink_iface);
+        if (FAILED(hr))
+            WARN("Failed to stream command list %p, hr %#lx.\n", command_list, hr);
+
+        while (context->clip_stack.count > saved_clip_count)
+            d2d_device_context_PopAxisAlignedClip(iface);
+        context->drawing_state = saved_state;
+        d2d_device_context_SetTextRenderingParams(iface, saved_text_params);
+        if (saved_text_params)
+            IDWriteRenderingParams_Release(saved_text_params);
+        ID2D1CommandList_Release(command_list);
+        return;
+    }
+
+    if (SUCCEEDED(ID2D1Image_QueryInterface(image, &IID_ID2D1Effect, (void **)&effect)))
+    {
+        CLSID clsid;
+
+        if (FAILED(ID2D1Effect_GetValue(effect, D2D1_PROPERTY_CLSID, D2D1_PROPERTY_TYPE_CLSID,
+                (BYTE *)&clsid, sizeof(clsid))))
+        {
+            FIXME("Failed to query CLSID for effect %p.\n", effect);
+            ID2D1Effect_Release(effect);
+            return;
+        }
+
+        if (IsEqualGUID(&clsid, &CLSID_D2D1Shadow))
+        {
+            TRACE("Skipping drop shadow effect %p.\n", effect);
+        }
+        else if (IsEqualGUID(&clsid, &CLSID_D2D12DAffineTransform) || IsEqualGUID(&clsid, &CLSID_D2D1Scale))
+        {
+            ID2D1Image *input0 = NULL;
+
+            ID2D1Effect_GetInput(effect, 0, &input0);
+            if (input0)
+            {
+                D2D1_MATRIX_3X2_F saved_transform = context->drawing_state.transform;
+                size_t saved_clip_count = context->clip_stack.count;
+                D2D1_MATRIX_3X2_F base, m, eff;
+                float dx = (target_offset ? target_offset->x : 0.0f) - (image_rect ? image_rect->left : 0.0f);
+                float dy = (target_offset ? target_offset->y : 0.0f) - (image_rect ? image_rect->top : 0.0f);
+
+                m._11 = 1.0f; m._12 = 0.0f;
+                m._21 = 0.0f; m._22 = 1.0f;
+                m._31 = 0.0f; m._32 = 0.0f;
+
+                if (IsEqualGUID(&clsid, &CLSID_D2D12DAffineTransform))
+                {
+                    ID2D1Effect_GetValue(effect, D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
+                            D2D1_PROPERTY_TYPE_MATRIX_3X2, (BYTE *)&m, sizeof(m));
+                }
+                else
+                {
+                    D2D1_VECTOR_2F scale = { 1.0f, 1.0f };
+                    D2D1_VECTOR_2F center = { 0.0f, 0.0f };
+
+                    ID2D1Effect_GetValue(effect, D2D1_SCALE_PROP_SCALE,
+                            D2D1_PROPERTY_TYPE_VECTOR2, (BYTE *)&scale, sizeof(scale));
+                    ID2D1Effect_GetValue(effect, D2D1_SCALE_PROP_CENTER_POINT,
+                            D2D1_PROPERTY_TYPE_VECTOR2, (BYTE *)&center, sizeof(center));
+                    m._11 = scale.x;
+                    m._22 = scale.y;
+                    m._31 = center.x * (1.0f - scale.x);
+                    m._32 = center.y * (1.0f - scale.y);
+                }
+
+                base._11 = 1.0f; base._12 = 0.0f;
+                base._21 = 0.0f; base._22 = 1.0f;
+                base._31 = dx;   base._32 = dy;
+                d2d_matrix_multiply(&base, &saved_transform);
+
+                if (image_rect)
+                {
+                    context->drawing_state.transform = base;
+                    d2d_device_context_PushAxisAlignedClip(iface, image_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                }
+
+                eff = m;
+                d2d_matrix_multiply(&eff, &base);
+                d2d_device_context_SetTransform(iface, &eff);
+                d2d_device_context_draw_image_internal(iface, input0, NULL, NULL,
+                        interpolation_mode, composite_mode, depth + 1, opacity_scale);
+
+                while (context->clip_stack.count > saved_clip_count)
+                    d2d_device_context_PopAxisAlignedClip(iface);
+                context->drawing_state.transform = saved_transform;
+                ID2D1Image_Release(input0);
+            }
+        }
+        else if (IsEqualGUID(&clsid, &CLSID_D2D1Crop))
+        {
+            ID2D1Image *input0 = NULL;
+
+            ID2D1Effect_GetInput(effect, 0, &input0);
+            if (input0)
+            {
+                D2D1_MATRIX_3X2_F saved_transform = context->drawing_state.transform;
+                size_t saved_clip_count = context->clip_stack.count;
+                D2D1_MATRIX_3X2_F base;
+                D2D1_RECT_F crop_rect;
+                float dx = (target_offset ? target_offset->x : 0.0f) - (image_rect ? image_rect->left : 0.0f);
+                float dy = (target_offset ? target_offset->y : 0.0f) - (image_rect ? image_rect->top : 0.0f);
+
+                base._11 = 1.0f; base._12 = 0.0f;
+                base._21 = 0.0f; base._22 = 1.0f;
+                base._31 = dx;   base._32 = dy;
+                d2d_matrix_multiply(&base, &saved_transform);
+                context->drawing_state.transform = base;
+
+                if (image_rect)
+                    d2d_device_context_PushAxisAlignedClip(iface, image_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                if (SUCCEEDED(ID2D1Effect_GetValue(effect, D2D1_CROP_PROP_RECT,
+                        D2D1_PROPERTY_TYPE_VECTOR4, (BYTE *)&crop_rect, sizeof(crop_rect))))
+                    d2d_device_context_PushAxisAlignedClip(iface, &crop_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+                d2d_device_context_draw_image_internal(iface, input0, NULL, NULL,
+                        interpolation_mode, composite_mode, depth + 1, opacity_scale);
+
+                while (context->clip_stack.count > saved_clip_count)
+                    d2d_device_context_PopAxisAlignedClip(iface);
+                context->drawing_state.transform = saved_transform;
+                ID2D1Image_Release(input0);
+            }
+        }
+        else if (IsEqualGUID(&clsid, &CLSID_D2D1Composite)
+                || IsEqualGUID(&clsid, &CLSID_D2D1Blend)
+                || IsEqualGUID(&clsid, &CLSID_D2D1ArithmeticComposite))
+        {
+            UINT32 i, count = ID2D1Effect_GetInputCount(effect);
+
+            for (i = 0; i < count; ++i)
+            {
+                ID2D1Image *input = NULL;
+                ID2D1Effect_GetInput(effect, i, &input);
+                if (input)
+                {
+                    d2d_device_context_draw_image_internal(iface, input, target_offset, image_rect,
+                            interpolation_mode, composite_mode, depth + 1, opacity_scale);
+                    ID2D1Image_Release(input);
+                }
+            }
+        }
+        else if (IsEqualGUID(&clsid, &CLSID_D2D1ColorMatrix))
+        {
+            ID2D1Image *input0 = NULL;
+
+            ID2D1Effect_GetInput(effect, 0, &input0);
+            if (input0)
+            {
+                D2D1_MATRIX_5X4_F cm;
+                float a = 1.0f;
+
+                if (SUCCEEDED(ID2D1Effect_GetValue(effect, D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
+                        D2D1_PROPERTY_TYPE_MATRIX_5X4, (BYTE *)&cm, sizeof(cm))))
+                {
+                    a = (cm._44 == 0.0f && cm._54 > 0.0f) ? cm._54 : cm._44;
+                    if (a < 0.0f) a = 0.0f;
+                    if (a > 1.0f) a = 1.0f;
+                }
+                d2d_device_context_draw_image_internal(iface, input0, target_offset, image_rect,
+                        interpolation_mode, composite_mode, depth + 1, opacity_scale * a);
+                ID2D1Image_Release(input0);
+            }
+        }
+        else if (IsEqualGUID(&clsid, &CLSID_D2D1GaussianBlur))
+        {
+            ID2D1Image *input0 = NULL;
+
+            ID2D1Effect_GetInput(effect, 0, &input0);
+            if (input0)
+            {
+                float std_dev = 3.0f;
+
+                ID2D1Effect_GetValue(effect, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+                        D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&std_dev, sizeof(std_dev));
+                if (std_dev <= 0.5f)
+                {
+                    d2d_device_context_draw_image_internal(iface, input0, target_offset, image_rect,
+                            interpolation_mode, composite_mode, depth + 1, opacity_scale);
+                }
+                else
+                {
+                    D2D1_MATRIX_3X2_F saved_transform = context->drawing_state.transform;
+                    size_t saved_clip_count = context->clip_stack.count;
+                    D2D1_MATRIX_3X2_F base, eff;
+                    float dx = (target_offset ? target_offset->x : 0.0f) - (image_rect ? image_rect->left : 0.0f);
+                    float dy = (target_offset ? target_offset->y : 0.0f) - (image_rect ? image_rect->top : 0.0f);
+                    float r1 = std_dev * 0.70f;
+                    float r2 = std_dev * 1.45f;
+                    float d1, d2;
+                    unsigned int i;
+                    struct { float ox, oy, w; } taps[17];
+
+                    if (r1 > 12.0f) r1 = 12.0f;
+                    if (r2 > 24.0f) r2 = 24.0f;
+                    d1 = r1 * 0.707f;
+                    d2 = r2 * 0.707f;
+
+                    taps[0].ox  =  0.0f; taps[0].oy  =  0.0f; taps[0].w  = 0.100f;
+                    taps[1].ox  =   -r1; taps[1].oy  =  0.0f; taps[1].w  = 0.065f;
+                    taps[2].ox  =    r1; taps[2].oy  =  0.0f; taps[2].w  = 0.065f;
+                    taps[3].ox  =  0.0f; taps[3].oy  =   -r1; taps[3].w  = 0.065f;
+                    taps[4].ox  =  0.0f; taps[4].oy  =    r1; taps[4].w  = 0.065f;
+                    taps[5].ox  =   -d1; taps[5].oy  =   -d1; taps[5].w  = 0.065f;
+                    taps[6].ox  =    d1; taps[6].oy  =   -d1; taps[6].w  = 0.065f;
+                    taps[7].ox  =   -d1; taps[7].oy  =    d1; taps[7].w  = 0.065f;
+                    taps[8].ox  =    d1; taps[8].oy  =    d1; taps[8].w  = 0.065f;
+                    taps[9].ox  =   -r2; taps[9].oy  =  0.0f; taps[9].w  = 0.032f;
+                    taps[10].ox =    r2; taps[10].oy =  0.0f; taps[10].w = 0.032f;
+                    taps[11].ox =  0.0f; taps[11].oy =   -r2; taps[11].w = 0.032f;
+                    taps[12].ox =  0.0f; taps[12].oy =    r2; taps[12].w = 0.032f;
+                    taps[13].ox =   -d2; taps[13].oy =   -d2; taps[13].w = 0.032f;
+                    taps[14].ox =    d2; taps[14].oy =   -d2; taps[14].w = 0.032f;
+                    taps[15].ox =   -d2; taps[15].oy =    d2; taps[15].w = 0.032f;
+                    taps[16].ox =    d2; taps[16].oy =    d2; taps[16].w = 0.032f;
+
+                    base._11 = 1.0f; base._12 = 0.0f;
+                    base._21 = 0.0f; base._22 = 1.0f;
+                    base._31 = dx;   base._32 = dy;
+                    d2d_matrix_multiply(&base, &saved_transform);
+
+                    if (image_rect)
+                    {
+                        context->drawing_state.transform = base;
+                        d2d_device_context_PushAxisAlignedClip(iface, image_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    }
+
+                    for (i = 0; i < ARRAY_SIZE(taps); ++i)
+                    {
+                        eff._11 = 1.0f;       eff._12 = 0.0f;
+                        eff._21 = 0.0f;       eff._22 = 1.0f;
+                        eff._31 = taps[i].ox; eff._32 = taps[i].oy;
+                        d2d_matrix_multiply(&eff, &base);
+                        d2d_device_context_SetTransform(iface, &eff);
+                        d2d_device_context_draw_image_internal(iface, input0, NULL, NULL,
+                                interpolation_mode, composite_mode, depth + 1, opacity_scale * taps[i].w);
+                    }
+
+                    while (context->clip_stack.count > saved_clip_count)
+                        d2d_device_context_PopAxisAlignedClip(iface);
+                    d2d_device_context_SetTransform(iface, &saved_transform);
+                }
+                ID2D1Image_Release(input0);
+            }
+        }
+        else if (IsEqualGUID(&clsid, &CLSID_D2D1ColorManagement)
+                || IsEqualGUID(&clsid, &CLSID_D2D1Premultiply)
+                || IsEqualGUID(&clsid, &CLSID_D2D1Grayscale)
+                || IsEqualGUID(&clsid, &CLSID_D2D1Brightness)
+                || IsEqualGUID(&clsid, &CLSID_D2D1Saturation)
+                || IsEqualGUID(&clsid, &CLSID_D2D1HueRotation))
+        {
+            ID2D1Image *input0 = NULL;
+
+            ID2D1Effect_GetInput(effect, 0, &input0);
+            if (input0)
+            {
+                d2d_device_context_draw_image_internal(iface, input0, target_offset, image_rect,
+                        interpolation_mode, composite_mode, depth + 1, opacity_scale);
+                ID2D1Image_Release(input0);
+            }
+        }
+        else
+        {
+            FIXME("Unhandled effect %s (%p).\n", debugstr_guid(&clsid), effect);
+        }
+
+        ID2D1Effect_Release(effect);
+        return;
+    }
+
     FIXME("Unhandled image %p.\n", image);
+}
+
+static void STDMETHODCALLTYPE d2d_device_context_DrawImage(ID2D1DeviceContext6 *iface, ID2D1Image *image,
+        const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode,
+        D2D1_COMPOSITE_MODE composite_mode)
+{
+    d2d_device_context_draw_image_internal(iface, image, target_offset, image_rect,
+            interpolation_mode, composite_mode, 0, 1.0f);
 }
 
 static void STDMETHODCALLTYPE d2d_device_context_DrawGdiMetafile(ID2D1DeviceContext6 *iface,
@@ -3432,7 +4585,7 @@ static HRESULT STDMETHODCALLTYPE d2d_text_renderer_GetPixelsPerDip(IDWriteTextRe
 
     TRACE("iface %p, ctx %p, ppd %p.\n", iface, ctx, ppd);
 
-    *ppd = render_target->desc.dpiY / 96.0f;
+    *ppd = d2d_context_dpi_y(render_target) / 96.0f;
 
     return S_OK;
 }
@@ -3564,7 +4717,7 @@ static HRESULT STDMETHODCALLTYPE d2d_text_renderer_DrawUnderline(IDWriteTextRend
             iface, ctx, baseline_origin_x, baseline_origin_y, underline, effect);
 
     /* minimal thickness in DIPs that will result in at least 1 pixel thick line */
-    thickness = max(96.0f / (render_target->desc.dpiY * sqrtf(m->_21 * m->_21 + m->_22 * m->_22)),
+    thickness = max(96.0f / (d2d_context_dpi_y(render_target) * sqrtf(m->_21 * m->_21 + m->_22 * m->_22)),
             underline->thickness);
 
     brush = d2d_draw_get_text_brush(context, effect);
@@ -3597,7 +4750,7 @@ static HRESULT STDMETHODCALLTYPE d2d_text_renderer_DrawStrikethrough(IDWriteText
             iface, ctx, baseline_origin_x, baseline_origin_y, strikethrough, effect);
 
     /* minimal thickness in DIPs that will result in at least 1 pixel thick line */
-    thickness = max(96.0f / (render_target->desc.dpiY * sqrtf(m->_21 * m->_21 + m->_22 * m->_22)),
+    thickness = max(96.0f / (d2d_context_dpi_y(render_target) * sqrtf(m->_21 * m->_21 + m->_22 * m->_22)),
             strikethrough->thickness);
 
     brush = d2d_draw_get_text_brush(context, effect);
@@ -3728,6 +4881,7 @@ static HRESULT STDMETHODCALLTYPE d2d_gdi_interop_render_target_GetDC(ID2D1GdiInt
     if (render_target->target.hdc)
         return D2DERR_WRONG_STATE;
 
+    d2d_device_context_resolve_msaa(render_target);
     if (FAILED(hr = d2d_gdi_interop_get_surface(render_target, &surface)))
         return hr;
 
@@ -3780,6 +4934,7 @@ static const D3D11_INPUT_ELEMENT_DESC shape_il_desc_outline[] =
     {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
     {"PREV", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
     {"NEXT", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    {"TEXCOORD", 0, DXGI_FORMAT_R32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
 };
 static const D3D11_INPUT_ELEMENT_DESC shape_il_desc_curve_outline[] =
 {
@@ -3804,6 +4959,7 @@ static const char shape_vs_code_outline[] =
     "float stroke_width;\n"
     "float4 transform_rtx;\n"
     "float4 transform_rty;\n"
+    "float4 aa_params;\n"
     "\n"
     "struct output\n"
     "{\n"
@@ -3813,36 +4969,33 @@ static const char shape_vs_code_outline[] =
     "    float4 position : SV_POSITION;\n"
     "};\n"
     "\n"
-    "/* The lines PₚᵣₑᵥP₀ and P₀Pₙₑₓₜ, both offset by ±½w, intersect each other at:\n"
-    " *\n"
-    " *   Pᵢ = P₀ ± w · ½q⃑ᵢ.\n"
-    " *\n"
-    " * Where:\n"
-    " *\n"
-    " *   q⃑ᵢ = q̂ₚᵣₑᵥ⊥ + tan(½θ) · -q̂ₚᵣₑᵥ\n"
-    " *   θ  = ∠PₚᵣₑᵥP₀Pₙₑₓₜ\n"
-    " *   q⃑ₚᵣₑᵥ = P₀ - Pₚᵣₑᵥ */\n"
-    "void main(float2 position : POSITION, float2 prev : PREV, float2 next : NEXT, out struct output o)\n"
+    "void main(float2 position : POSITION, float2 prev : PREV, float2 next : NEXT, float side : TEXCOORD0,\n"
+    "        out struct output o)\n"
     "{\n"
     "    float2 q_prev, q_next, v_p, q_i;\n"
-    "    float2x2 geom;\n"
-    "    float l;\n"
+    "    float2x2 geom, rt;\n"
+    "    float l, d, scale_perp, half_w_px, pad_px, eff_half_w;\n"
     "\n"
-    "    o.stroke_transform = float2x2(transform_rtx.xy, transform_rty.xy) * stroke_width * 0.5f;\n"
+    "    rt = float2x2(transform_rtx.xy, transform_rty.xy);\n"
+    "    o.stroke_transform = rt * stroke_width * 0.5f;\n"
     "\n"
     "    geom = float2x2(transform_geometry._11_21, transform_geometry._12_22);\n"
     "    q_prev = normalize(mul(geom, prev));\n"
     "    q_next = normalize(mul(geom, next));\n"
     "\n"
-    "    /* tan(½θ) = sin(θ) / (1 + cos(θ))\n"
-    "     *         = (q̂ₚᵣₑᵥ⊥ · q̂ₙₑₓₜ) / (1 + (q̂ₚᵣₑᵥ · q̂ₙₑₓₜ)) */\n"
     "    v_p = float2(-q_prev.y, q_prev.x);\n"
-    "    l = -dot(v_p, q_next) / (1.0f + dot(q_prev, q_next));\n"
+    "    d = 1.0f + dot(q_prev, q_next);\n"
+    "    l = d > 1e-4f ? clamp(-dot(v_p, q_next) / d, -10.0f, 10.0f) : 0.0f;\n"
     "    q_i = l * q_prev + v_p;\n"
     "\n"
-    "    o.b = float4(0.0, 0.0, 0.0, 0.0);\n"
+    "    scale_perp = max(length(mul(rt, v_p)), 1e-4f);\n"
+    "    half_w_px = 0.5f * stroke_width * scale_perp;\n"
+    "    pad_px = aa_params.x;\n"
+    "    eff_half_w = 0.5f * stroke_width + pad_px / scale_perp;\n"
     "\n"
-    "    o.p = mul(float3(position, 1.0f), transform_geometry) + stroke_width * 0.5f * q_i;\n"
+    "    o.b = pad_px > 0.0f ? float4(0.0, side * (half_w_px + pad_px), half_w_px, 0.0) : float4(0.0, 0.0, 0.0, 0.0);\n"
+    "\n"
+    "    o.p = mul(float3(position, 1.0f), transform_geometry) + eff_half_w * q_i;\n"
     "    position = mul(float2x3(transform_rtx.xyz, transform_rty.xyz), float3(o.p, 1.0f))\n"
     "            * float2(transform_rtx.w, transform_rty.w);\n"
     "    o.position = float4(position + float2(-1.0f, 1.0f), 0.0f, 1.0f);\n"
@@ -3869,6 +5022,7 @@ static const char shape_vs_code_bezier_outline[] =
     "float stroke_width;\n"
     "float4 transform_rtx;\n"
     "float4 transform_rty;\n"
+    "float4 aa_params;\n"
     "\n"
     "struct output\n"
     "{\n"
@@ -3883,7 +5037,7 @@ static const char shape_vs_code_bezier_outline[] =
     "{\n"
     "    float2 q_prev, q_next, v_p, q_i, p;\n"
     "    float2x2 geom, rt;\n"
-    "    float l;\n"
+    "    float l, d, scale_perp, eff_half_w;\n"
     "\n"
     "    geom = float2x2(transform_geometry._11_21, transform_geometry._12_22);\n"
     "    rt = float2x2(transform_rtx.xy, transform_rty.xy);\n"
@@ -3902,9 +5056,12 @@ static const char shape_vs_code_bezier_outline[] =
     "    q_next = normalize(mul(geom, next));\n"
     "\n"
     "    v_p = float2(-q_prev.y, q_prev.x);\n"
-    "    l = -dot(v_p, q_next) / (1.0f + dot(q_prev, q_next));\n"
+    "    d = 1.0f + dot(q_prev, q_next);\n"
+    "    l = d > 1e-4f ? clamp(-dot(v_p, q_next) / d, -10.0f, 10.0f) : 0.0f;\n"
     "    q_i = l * q_prev + v_p;\n"
-    "    p += 0.5f * stroke_width * q_i;\n"
+    "    scale_perp = max(length(mul(rt, v_p)), 1e-4f);\n"
+    "    eff_half_w = 0.5f * stroke_width + aa_params.x / scale_perp;\n"
+    "    p += eff_half_w * q_i;\n"
     "\n"
     "    v_p = mul(rt, p2);\n"
     "    v_p = normalize(float2(-v_p.y, v_p.x));\n"
@@ -3921,7 +5078,7 @@ static const char shape_vs_code_bezier_outline[] =
     "        o.b.y = dot(v_p, p1);\n"
     "    }\n"
     "\n"
-    "    o.p = mul(float3(position, 1.0f), transform_geometry) + 0.5f * stroke_width * q_i;\n"
+    "    o.p = mul(float3(position, 1.0f), transform_geometry) + eff_half_w * q_i;\n"
     "    position = mul(float2x3(transform_rtx.xyz, transform_rty.xyz), float3(o.p, 1.0f))\n"
     "            * float2(transform_rtx.w, transform_rty.w);\n"
     "    o.position = float4(position + float2(-1.0f, 1.0f), 0.0f, 1.0f);\n"
@@ -3948,6 +5105,7 @@ static const char shape_vs_code_arc_outline[] =
     "float stroke_width;\n"
     "float4 transform_rtx;\n"
     "float4 transform_rty;\n"
+    "float4 aa_params;\n"
     "\n"
     "struct output\n"
     "{\n"
@@ -3962,9 +5120,7 @@ static const char shape_vs_code_arc_outline[] =
     "{\n"
     "    float2 q_prev, q_next, v_p, q_i, p;\n"
     "    float2x2 geom, rt, p_inv;\n"
-    "    float l;\n"
-    "    float a;\n"
-    "    float2 bc;\n"
+    "    float l, d, scale_perp, eff_half_w;\n"
     "\n"
     "    geom = float2x2(transform_geometry._11_21, transform_geometry._12_22);\n"
     "    rt = float2x2(transform_rtx.xy, transform_rty.xy);\n"
@@ -3983,15 +5139,18 @@ static const char shape_vs_code_arc_outline[] =
     "    q_next = normalize(mul(geom, next));\n"
     "\n"
     "    v_p = float2(-q_prev.y, q_prev.x);\n"
-    "    l = -dot(v_p, q_next) / (1.0f + dot(q_prev, q_next));\n"
+    "    d = 1.0f + dot(q_prev, q_next);\n"
+    "    l = d > 1e-4f ? clamp(-dot(v_p, q_next) / d, -10.0f, 10.0f) : 0.0f;\n"
     "    q_i = l * q_prev + v_p;\n"
-    "    p += 0.5f * stroke_width * q_i;\n"
+    "    scale_perp = max(length(mul(rt, v_p)), 1e-4f);\n"
+    "    eff_half_w = 0.5f * stroke_width + aa_params.x / scale_perp;\n"
+    "    p += eff_half_w * q_i;\n"
     "\n"
     "    p_inv = float2x2(p1.y, -p1.x, p2.y - p1.y, p1.x - p2.x) / (p1.x * p2.y - p2.x * p1.y);\n"
     "    o.b.xy = mul(p_inv, p) + float2(1.0f, 0.0f);\n"
     "    o.b.zw = 0.0f;\n"
     "\n"
-    "    o.p = mul(float3(position, 1.0f), transform_geometry) + 0.5f * stroke_width * q_i;\n"
+    "    o.p = mul(float3(position, 1.0f), transform_geometry) + eff_half_w * q_i;\n"
     "    position = mul(float2x3(transform_rtx.xyz, transform_rty.xyz), float3(o.p, 1.0f))\n"
     "            * float2(transform_rtx.w, transform_rty.w);\n"
     "    o.position = float4(position + float2(-1.0f, 1.0f), 0.0f, 1.0f);\n"
@@ -4049,6 +5208,8 @@ static const char shape_ps_code[] =
     "\n"
     "bool outline;\n"
     "bool is_arc;\n"
+    "uint aa_mode;\n"
+    "uint pad;\n"
     "struct brush\n"
     "{\n"
     "    uint type;\n"
@@ -4188,56 +5349,76 @@ static const char shape_ps_code[] =
     "\n"
     "    if (outline)\n"
     "    {\n"
-    "        float2 du, dv, df;\n"
-    "        float4 uv;\n"
-    "\n"
-    "        /* Evaluate the implicit form of the curve (u² - v = 0\n"
-    "         * for Béziers, u² + v² - 1 = 0 for arcs) in texture\n"
-    "         * space, using the screen-space partial derivatives\n"
-    "         * to convert the calculated distance to object space.\n"
-    "         *\n"
-    "         * d(x, y) = |f(x, y)| / ‖∇f(x, y)‖\n"
-    "         *         = |f(x, y)| / √((∂f/∂x)² + (∂f/∂y)²)\n"
-    "         *\n"
-    "         * For Béziers:\n"
-    "         * f(x, y) = u(x, y)² - v(x, y)\n"
-    "         * ∂f/∂x = 2u · ∂u/∂x - ∂v/∂x\n"
-    "         * ∂f/∂y = 2u · ∂u/∂y - ∂v/∂y\n"
-    "         *\n"
-    "         * For arcs:\n"
-    "         * f(x, y) = u(x, y)² + v(x, y)² - 1\n"
-    "         * ∂f/∂x = 2u · ∂u/∂x + 2v · ∂v/∂x\n"
-    "         * ∂f/∂y = 2u · ∂u/∂y + 2v · ∂v/∂y */\n"
-    "        uv = i.b;\n"
-    "        du = float2(ddx(uv.x), ddy(uv.x));\n"
-    "        dv = float2(ddx(uv.y), ddy(uv.y));\n"
-    "\n"
-    "        if (!is_arc)\n"
+    "        if (aa_mode == 2)\n"
     "        {\n"
-    "            df = 2.0f * uv.x * du - dv;\n"
-    "\n"
-    "            clip(dot(df, uv.zw));\n"
-    "            clip(length(mul(i.stroke_transform, df)) - abs(uv.x * uv.x - uv.y));\n"
+    "            float dist_px = abs(i.b.y);\n"
+    "            float half_w_px = i.b.z;\n"
+    "            float cov = saturate(min(dist_px + 0.5f, half_w_px) - max(dist_px - 0.5f, -half_w_px));\n"
+    "            clip(cov - 1e-4f);\n"
+    "            colour *= cov;\n"
     "        }\n"
     "        else\n"
     "        {\n"
-    "            df = 2.0f * uv.x * du + 2.0f * uv.y * dv;\n"
+    "            float2 du, dv, df;\n"
+    "            float4 uv;\n"
+    "            float f;\n"
     "\n"
+    "            uv = i.b;\n"
+    "            du = float2(ddx(uv.x), ddy(uv.x));\n"
+    "            dv = float2(ddx(uv.y), ddy(uv.y));\n"
+    "            if (!is_arc)\n"
+    "            {\n"
+    "                df = 2.0f * uv.x * du - dv;\n"
+    "                f = uv.x * uv.x - uv.y;\n"
+    "            }\n"
+    "            else\n"
+    "            {\n"
+    "                df = 2.0f * uv.x * du + 2.0f * uv.y * dv;\n"
+    "                f = uv.x * uv.x + uv.y * uv.y - 1.0f;\n"
+    "            }\n"
     "            clip(dot(df, uv.zw));\n"
-    "            clip(length(mul(i.stroke_transform, df)) - abs(uv.x * uv.x + uv.y * uv.y - 1.0f));\n"
+    "            if (aa_mode == 1)\n"
+    "            {\n"
+    "                float grad_len = length(df);\n"
+    "                if (grad_len > 1e-6f)\n"
+    "                {\n"
+    "                    float half_w_px = length(mul(i.stroke_transform, df)) / grad_len;\n"
+    "                    float dist_px = abs(f) / grad_len;\n"
+    "                    float cov = saturate(min(dist_px + 0.5f, half_w_px) - max(dist_px - 0.5f, -half_w_px));\n"
+    "                    clip(cov - 1e-4f);\n"
+    "                    colour *= cov;\n"
+    "                }\n"
+    "            }\n"
+    "            else\n"
+    "            {\n"
+    "                clip(length(mul(i.stroke_transform, df)) - abs(f));\n"
+    "            }\n"
     "        }\n"
     "    }\n"
     "    else\n"
     "    {\n"
-    "        /* Evaluate the implicit form of the curve in texture space.\n"
-    "         * \"i.b.z\" determines which side of the curve is shaded. */\n"
-    "        if (!is_arc)\n"
+    "        float f = !is_arc ? (i.b.x * i.b.x - i.b.y) : (i.b.x * i.b.x + i.b.y * i.b.y - 1.0f);\n"
+    "        if (aa_mode == 1)\n"
     "        {\n"
-    "            clip((i.b.x * i.b.x - i.b.y) * i.b.z);\n"
+    "            float2 du = float2(ddx(i.b.x), ddy(i.b.x));\n"
+    "            float2 dv = float2(ddx(i.b.y), ddy(i.b.y));\n"
+    "            float2 df = !is_arc ? (2.0f * i.b.x * du - dv) : (2.0f * i.b.x * du + 2.0f * i.b.y * dv);\n"
+    "            float grad_len = length(df);\n"
+    "            if (grad_len > 1e-6f)\n"
+    "            {\n"
+    "                float sd = (f * i.b.z) / grad_len;\n"
+    "                float cov = saturate(sd + 0.5f);\n"
+    "                clip(cov - 1e-4f);\n"
+    "                colour *= cov;\n"
+    "            }\n"
+    "            else\n"
+    "            {\n"
+    "                clip(f * i.b.z);\n"
+    "            }\n"
     "        }\n"
     "        else\n"
     "        {\n"
-    "            clip((i.b.x * i.b.x + i.b.y * i.b.y - 1.0) * i.b.z);\n"
+    "            clip(f * i.b.z);\n"
     "        }\n"
     "    }\n"
     "\n"
@@ -4427,6 +5608,15 @@ static HRESULT d2d_device_context_init(struct d2d_device_context *render_target,
         goto err;
     }
 
+    rs_desc.MultisampleEnable = TRUE;
+    if (FAILED(hr = ID3D11Device1_CreateRasterizerState(render_target->d3d_device, &rs_desc, &render_target->rs_msaa)))
+    {
+        WARN("Failed to create MSAA rasteriser state, hr %#lx.\n", hr);
+        goto err;
+    }
+
+    render_target->aa_flags = d2d_load_aa_flags();
+
     if (FAILED(hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
             &IID_IDWriteFactory, (IUnknown **)&dwrite_factory)))
     {
@@ -4459,6 +5649,9 @@ static HRESULT d2d_device_context_init(struct d2d_device_context *render_target,
 err:
     if (render_target->default_text_rendering_params)
         IDWriteRenderingParams_Release(render_target->default_text_rendering_params);
+    d2d_device_context_release_msaa(render_target);
+    if (render_target->rs_msaa)
+        ID3D11RasterizerState_Release(render_target->rs_msaa);
     if (render_target->rs)
         ID3D11RasterizerState_Release(render_target->rs);
     if (render_target->vb)

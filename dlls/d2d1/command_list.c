@@ -567,9 +567,10 @@ static HRESULT STDMETHODCALLTYPE d2d_command_list_Close(ID2D1CommandList *iface)
 {
     struct d2d_command_list *command_list = impl_from_ID2D1CommandList(iface);
 
-    FIXME("iface %p stub.\n", iface);
+    TRACE("iface %p.\n", iface);
 
-    if (command_list->state != D2D_COMMAND_LIST_STATE_OPEN)
+    if (command_list->state != D2D_COMMAND_LIST_STATE_INITIAL
+            && command_list->state != D2D_COMMAND_LIST_STATE_OPEN)
         return D2DERR_WRONG_STATE;
 
     command_list->state = D2D_COMMAND_LIST_STATE_CLOSED;
@@ -790,7 +791,8 @@ void d2d_command_list_set_transform(struct d2d_command_list *command_list,
 void d2d_command_list_begin_draw(struct d2d_command_list *command_list,
         const struct d2d_device_context *context)
 {
-    if (command_list->state != D2D_COMMAND_LIST_STATE_INITIAL)
+    if (command_list->state != D2D_COMMAND_LIST_STATE_INITIAL
+            && command_list->state != D2D_COMMAND_LIST_STATE_OPEN)
     {
         command_list->state = D2D_COMMAND_LIST_STATE_ERROR;
         return;

@@ -199,6 +199,7 @@ static HRESULT STDMETHODCALLTYPE d2d_bitmap_CopyFromRenderTarget(ID2D1Bitmap1 *i
         return hr;
     }
 
+    d2d_render_target_resolve_msaa(device_context);
     ID2D1DeviceContext_GetTarget(device_context, &target);
     ID2D1DeviceContext_Release(device_context);
 

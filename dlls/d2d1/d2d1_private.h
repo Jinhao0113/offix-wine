@@ -116,11 +116,20 @@ struct d2d_brush_cb
     } u;
 };
 
+enum d2d_aa_flags
+{
+    D2D_AA_OFF    = 0,
+    D2D_AA_SHADER = 1,
+    D2D_AA_MSAA   = 2,
+    D2D_AA_BOTH   = D2D_AA_SHADER | D2D_AA_MSAA,
+};
+
 struct d2d_ps_cb
 {
     BOOL outline;
     BOOL is_arc;
-    BOOL pad[2];
+    UINT aa_mode;
+    UINT pad;
     struct d2d_brush_cb colour_brush;
     struct d2d_brush_cb opacity_brush;
 };
@@ -139,6 +148,7 @@ struct d2d_vs_cb
     } transform_geometry;
     struct d2d_vec4 transform_rtx;
     struct d2d_vec4 transform_rty;
+    struct d2d_vec4 aa_params;
 };
 
 struct d2d_device_context_ops
@@ -221,7 +231,22 @@ struct d2d_device_context
     struct d2d_clip_stack clip_stack;
 
     struct d2d_indexed_objects vertex_buffers;
+
+    unsigned int aa_flags;
+    ID3D11RasterizerState *rs_msaa;
+    ID3D11Texture2D *msaa_tex;
+    ID3D11RenderTargetView *msaa_rtv;
+    ID3D11Texture2D *msaa_copy_tex;
+    ID3D11ShaderResourceView *msaa_copy_srv;
+    ID3D11Buffer *msaa_vs_cb;
+    ID3D11Buffer *msaa_ps_cb;
+    D2D1_SIZE_U msaa_size;
+    DXGI_FORMAT msaa_format;
+    struct d2d_bitmap *msaa_target;
+    BOOL msaa_dirty;
 };
+
+void d2d_render_target_resolve_msaa(ID2D1DeviceContext *iface);
 
 HRESULT d2d_d3d_create_render_target(struct d2d_device *device, IDXGISurface *surface, IUnknown *outer_unknown,
         const struct d2d_device_context_ops *ops, const D2D1_RENDER_TARGET_PROPERTIES *desc,
@@ -537,6 +562,7 @@ struct d2d_outline_vertex
     D2D1_POINT_2F position;
     D2D1_POINT_2F prev;
     D2D1_POINT_2F next;
+    float side;
 };
 
 struct d2d_curve_outline_vertex

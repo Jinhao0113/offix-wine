@@ -305,11 +305,12 @@ static void d2d_face_set(struct d2d_face *f, UINT16 v0, UINT16 v1, UINT16 v2)
 }
 
 static void d2d_outline_vertex_set(struct d2d_outline_vertex *v, float x, float y,
-        float prev_x, float prev_y, float next_x, float next_y)
+        float prev_x, float prev_y, float next_x, float next_y, float side)
 {
     d2d_point_set(&v->position, x, y);
     d2d_point_set(&v->prev, prev_x, prev_y);
     d2d_point_set(&v->next, next_x, next_y);
+    v->side = side;
 }
 
 static void d2d_curve_outline_vertex_set(struct d2d_curve_outline_vertex *a, const D2D1_POINT_2F *position,
@@ -1057,15 +1058,58 @@ static BOOL d2d_figure_add_original_bezier_controls(struct d2d_figure *figure, s
     return TRUE;
 }
 
+static bool d2d_figure_add_cubic_bezier(struct d2d_figure *figure,
+        const D2D1_POINT_2F *p0, const D2D1_POINT_2F *p1,
+        const D2D1_POINT_2F *p2, const D2D1_POINT_2F *p3,
+        enum d2d_vertex_type first_type, unsigned int depth)
+{
+    float dx = p3->x - 3.0f * p2->x + 3.0f * p1->x - p0->x;
+    float dy = p3->y - 3.0f * p2->y + 3.0f * p1->y - p0->y;
+
+    /* Max distance between cubic (p0,p1,p2,p3) and midpoint quadratic approx is
+     * sqrt(3)/36 * ||p3 - 3*p2 + 3*p1 - p0||. Threshold err <= 0.1 DIP => ||...||^2 <= 4.32. */
+    if (depth < 5 && (dx * dx + dy * dy) > 4.32f)
+    {
+        D2D1_POINT_2F q01, q12, q23, r0, r1, mid;
+
+        d2d_point_lerp(&q01, p0, p1, 0.5f);
+        d2d_point_lerp(&q12, p1, p2, 0.5f);
+        d2d_point_lerp(&q23, p2, p3, 0.5f);
+        d2d_point_lerp(&r0, &q01, &q12, 0.5f);
+        d2d_point_lerp(&r1, &q12, &q23, 0.5f);
+        d2d_point_lerp(&mid, &r0, &r1, 0.5f);
+
+        return d2d_figure_add_cubic_bezier(figure, p0, &q01, &r0, &mid, first_type, depth + 1)
+                && d2d_figure_add_cubic_bezier(figure, &mid, &r1, &q23, p3,
+                        D2D_VERTEX_TYPE_SPLIT_BEZIER, depth + 1);
+    }
+    else
+    {
+        D2D1_RECT_F bezier_bounds;
+        D2D1_POINT_2F q;
+
+        q.x = (p1->x + p2->x) * 0.75f - (p0->x + p3->x) * 0.25f;
+        q.y = (p1->y + p2->y) * 0.75f - (p0->y + p3->y) * 0.25f;
+        figure->vertex_types[figure->vertex_count - 1] = first_type;
+
+        d2d_rect_get_bezier_bounds(&bezier_bounds, p0, &q, p3);
+        if (!d2d_figure_add_bezier_controls(figure, 1, &q))
+            return false;
+        if (!d2d_figure_add_vertex(figure, *p3))
+            return false;
+        d2d_rect_union(&figure->bounds, &bezier_bounds);
+        return true;
+    }
+}
+
 static bool d2d_figure_add_beziers(struct d2d_figure *figure, const D2D1_BEZIER_SEGMENT *beziers,
         UINT32 count)
 {
-    D2D1_POINT_2F p;
     unsigned int i;
 
     for (i = 0; i < count; ++i)
     {
-        D2D1_RECT_F bezier_bounds;
+        D2D1_POINT_2F p0;
 
         if (!d2d_figure_add_original_bezier_controls(figure, 1, &beziers[i].point1)
                 || !d2d_figure_add_original_bezier_controls(figure, 1, &beziers[i].point2))
@@ -1073,23 +1117,11 @@ static bool d2d_figure_add_beziers(struct d2d_figure *figure, const D2D1_BEZIER_
             return false;
         }
 
-        /* FIXME: This tries to approximate a cubic Bézier with a quadratic one. */
-        p.x = (beziers[i].point1.x + beziers[i].point2.x) * 0.75f;
-        p.y = (beziers[i].point1.y + beziers[i].point2.y) * 0.75f;
-        p.x -= (figure->vertices[figure->vertex_count - 1].x + beziers[i].point3.x) * 0.25f;
-        p.y -= (figure->vertices[figure->vertex_count - 1].y + beziers[i].point3.y) * 0.25f;
-        figure->vertex_types[figure->vertex_count - 1] = D2D_VERTEX_TYPE_BEZIER;
-
-        d2d_rect_get_bezier_bounds(&bezier_bounds, &figure->vertices[figure->vertex_count - 1],
-                &p, &beziers[i].point3);
-
-        if (!d2d_figure_add_bezier_controls(figure, 1, &p))
+        /* Copy p0 by value since d2d_figure_add_vertex() may realloc figure->vertices. */
+        p0 = figure->vertices[figure->vertex_count - 1];
+        if (!d2d_figure_add_cubic_bezier(figure, &p0, &beziers[i].point1, &beziers[i].point2,
+                &beziers[i].point3, D2D_VERTEX_TYPE_BEZIER, 0))
             return false;
-
-        if (!d2d_figure_add_vertex(figure, beziers[i].point3))
-            return false;
-
-        d2d_rect_union(&figure->bounds, &bezier_bounds);
     }
 
     return true;
@@ -2938,7 +2970,13 @@ static BOOL d2d_geometry_outline_add_join(struct d2d_geometry *geometry,
     struct d2d_outline_vertex *v;
     struct d2d_face *f;
     size_t base_idx;
-    float ccw;
+    float ccw, dot;
+
+    /* Collinear continuations and near-degenerate reversals need no miter join. */
+    dot = prev->x * next->x + prev->y * next->y;
+    ccw = d2d_point_ccw(&origin, prev, next);
+    if (dot < -0.9999f || fabsf(ccw) < 1e-6f)
+        return TRUE;
 
     if (!d2d_array_reserve((void **)&geometry->outline.vertices, &geometry->outline.vertices_size,
             geometry->outline.vertex_count + 4, sizeof(*geometry->outline.vertices)))
@@ -2957,29 +2995,19 @@ static BOOL d2d_geometry_outline_add_join(struct d2d_geometry *geometry,
     }
     f = &geometry->outline.faces[geometry->outline.face_count];
 
-    ccw = d2d_point_ccw(&origin, prev, next);
-    if (ccw == 0.0f)
+    if (ccw < 0.0f)
     {
-        d2d_outline_vertex_set(&v[0], p0->x, p0->y, -prev->x, -prev->y, -prev->x, -prev->y);
-        d2d_outline_vertex_set(&v[1], p0->x, p0->y,  prev->x,  prev->y,  prev->x,  prev->y);
-        d2d_outline_vertex_set(&v[2], p0->x + 25.0f * -prev->x, p0->y + 25.0f * -prev->y,
-                 prev->x,  prev->y,  prev->x,  prev->y);
-        d2d_outline_vertex_set(&v[3], p0->x + 25.0f * -prev->x, p0->y + 25.0f * -prev->y,
-                -prev->x, -prev->y, -prev->x, -prev->y);
-    }
-    else if (ccw < 0.0f)
-    {
-        d2d_outline_vertex_set(&v[0], p0->x, p0->y,  next->x,  next->y, -prev->x, -prev->y);
-        d2d_outline_vertex_set(&v[1], p0->x, p0->y, -next->x, -next->y, -next->x, -next->y);
-        d2d_outline_vertex_set(&v[2], p0->x, p0->y, -next->x, -next->y,  prev->x,  prev->y);
-        d2d_outline_vertex_set(&v[3], p0->x, p0->y,  prev->x,  prev->y,  prev->x,  prev->y);
+        d2d_outline_vertex_set(&v[0], p0->x, p0->y,  next->x,  next->y, -prev->x, -prev->y, -1.0f);
+        d2d_outline_vertex_set(&v[1], p0->x, p0->y, -next->x, -next->y, -next->x, -next->y,  1.0f);
+        d2d_outline_vertex_set(&v[2], p0->x, p0->y, -next->x, -next->y,  prev->x,  prev->y,  1.0f);
+        d2d_outline_vertex_set(&v[3], p0->x, p0->y,  prev->x,  prev->y,  prev->x,  prev->y,  1.0f);
     }
     else
     {
-        d2d_outline_vertex_set(&v[0], p0->x, p0->y,  prev->x,  prev->y, -next->x, -next->y);
-        d2d_outline_vertex_set(&v[1], p0->x, p0->y, -prev->x, -prev->y, -prev->x, -prev->y);
-        d2d_outline_vertex_set(&v[2], p0->x, p0->y, -prev->x, -prev->y,  next->x,  next->y);
-        d2d_outline_vertex_set(&v[3], p0->x, p0->y,  next->x,  next->y,  next->x,  next->y);
+        d2d_outline_vertex_set(&v[0], p0->x, p0->y,  prev->x,  prev->y, -next->x, -next->y, -1.0f);
+        d2d_outline_vertex_set(&v[1], p0->x, p0->y, -prev->x, -prev->y, -prev->x, -prev->y,  1.0f);
+        d2d_outline_vertex_set(&v[2], p0->x, p0->y, -prev->x, -prev->y,  next->x,  next->y,  1.0f);
+        d2d_outline_vertex_set(&v[3], p0->x, p0->y,  next->x,  next->y,  next->x,  next->y,  1.0f);
     }
     geometry->outline.vertex_count += 4;
 
@@ -3018,10 +3046,10 @@ static BOOL d2d_geometry_outline_add_line_segment(struct d2d_geometry *geometry,
     d2d_point_subtract(&q_next, next, p0);
     d2d_point_normalise(&q_next);
 
-    d2d_outline_vertex_set(&v[0], p0->x, p0->y,  q_next.x,  q_next.y,  q_next.x,  q_next.y);
-    d2d_outline_vertex_set(&v[1], p0->x, p0->y, -q_next.x, -q_next.y, -q_next.x, -q_next.y);
-    d2d_outline_vertex_set(&v[2], next->x, next->y,  q_next.x,  q_next.y,  q_next.x,  q_next.y);
-    d2d_outline_vertex_set(&v[3], next->x, next->y, -q_next.x, -q_next.y, -q_next.x, -q_next.y);
+    d2d_outline_vertex_set(&v[0], p0->x, p0->y,  q_next.x,  q_next.y,  q_next.x,  q_next.y,  1.0f);
+    d2d_outline_vertex_set(&v[1], p0->x, p0->y, -q_next.x, -q_next.y, -q_next.x, -q_next.y, -1.0f);
+    d2d_outline_vertex_set(&v[2], next->x, next->y,  q_next.x,  q_next.y,  q_next.x,  q_next.y,  1.0f);
+    d2d_outline_vertex_set(&v[3], next->x, next->y, -q_next.x, -q_next.y, -q_next.x, -q_next.y, -1.0f);
     geometry->outline.vertex_count += 4;
 
     d2d_face_set(&f[0], base_idx + 0, base_idx + 1, base_idx + 2);
