@@ -383,6 +383,11 @@ static BOOL session_set_option( struct object_header *hdr, DWORD option, void *b
     }
 
     default:
+        if (option >= 128 || option == WINHTTP_OPTION_AUTOLOGON_POLICY)
+        {
+            FIXME( "unimplemented option %lu (accepted)\n", option );
+            return TRUE;
+        }
         FIXME( "unimplemented option %lu\n", option );
         SetLastError( ERROR_WINHTTP_INVALID_OPTION );
         return FALSE;
@@ -1441,6 +1446,11 @@ static BOOL request_set_option( struct object_header *hdr, DWORD option, void *b
         return TRUE;
     }
     default:
+        if (option >= 128 || option == WINHTTP_OPTION_AUTOLOGON_POLICY)
+        {
+            FIXME( "unimplemented option %lu (accepted)\n", option );
+            return TRUE;
+        }
         FIXME( "unimplemented option %lu\n", option );
         SetLastError( ERROR_WINHTTP_INVALID_OPTION );
         return FALSE;
@@ -1706,6 +1716,11 @@ static BOOL set_option( struct object_header *hdr, DWORD option, void *buffer, D
     }
     default:
         if (hdr->vtbl->set_option) ret = hdr->vtbl->set_option( hdr, option, buffer, buflen );
+        else if (option >= 128 || option == WINHTTP_OPTION_AUTOLOGON_POLICY)
+        {
+            FIXME( "unimplemented option %lu (accepted)\n", option );
+            return TRUE;
+        }
         else
         {
             FIXME( "unimplemented option %lu\n", option );
