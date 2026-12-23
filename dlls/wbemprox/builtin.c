@@ -41,6 +41,10 @@
 #include "ntddstor.h"
 #include "setupapi.h"
 #include "devguid.h"
+#include "shlwapi.h"
+#include "xmllite.h"
+#include "slpublic.h"
+#include "slerror.h"
 
 #include "wine/debug.h"
 #include "wbemprox_private.h"
@@ -502,11 +506,56 @@ static const struct column col_sid[] =
 };
 static const struct column col_softwarelicensingproduct[] =
 {
-    { L"ApplicationId",     CIM_STRING },
-    { L"LicenseIsAddon",    CIM_BOOLEAN },
-    { L"LicenseStatus",     CIM_UINT32 },
+    { L"ID", CIM_STRING|COL_FLAG_KEY|COL_FLAG_DYNAMIC },
+    { L"ApplicationID", CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"Description", CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"Name", CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"LicenseIsAddon", CIM_BOOLEAN },
+    { L"LicenseStatus", CIM_UINT32 },
+    { L"LicenseStatusReason", CIM_UINT32 },
     { L"PartialProductKey", CIM_STRING },
- };
+    { L"ProductKeyID", CIM_STRING },
+    { L"ProductKeyID2", CIM_STRING },
+    { L"EvaluationEndDate", CIM_DATETIME },
+    { L"GracePeriodRemaining", CIM_UINT32 },
+    { L"KeyManagementServiceLookupDomain", CIM_STRING },
+    { L"VLActivationType", CIM_UINT32 },
+    { L"ADActivationObjectName", CIM_STRING },
+    { L"ADActivationObjectDN", CIM_STRING },
+    { L"ADActivationCsvlkPid", CIM_STRING },
+    { L"ADActivationCsvlkSkuId", CIM_STRING },
+    { L"VLActivationTypeEnabled", CIM_UINT32 },
+    { L"DiscoveredKeyManagementServiceMachineName", CIM_STRING },
+    { L"DiscoveredKeyManagementServiceMachinePort", CIM_UINT32 },
+    { L"VLActivationInterval", CIM_UINT32 },
+    { L"VLRenewalInterval", CIM_UINT32 },
+    { L"KeyManagementServiceMachine", CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"KeyManagementServicePort", CIM_UINT32 },
+    { L"OfflineInstallationId", CIM_STRING },
+    /* methods */
+    { L"SetKeyManagementServiceMachine", CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+    { L"SetKeyManagementServicePort", CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+    { L"ClearKeyManagementServiceMachine", CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+    { L"ClearKeyManagementServicePort", CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+    { L"Activate", CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+    { L"UninstallProductKey", CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+};
+static const struct column col_softwarelicensingservice[] =
+{
+    { L"Version", CIM_STRING|COL_FLAG_KEY|COL_FLAG_DYNAMIC },
+    { L"ClientMachineID", CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"KeyManagementServiceMachine", CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"KeyManagementServicePort", CIM_UINT32 },
+    { L"KeyManagementServiceHostCaching", CIM_BOOLEAN },
+    /* methods */
+    { L"InstallProductKey", CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+    { L"RefreshLicenseStatus", CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+    { L"DisableKeyManagementServiceHostCaching", CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+    { L"SetKeyManagementServiceMachine", CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+    { L"SetKeyManagementServicePort", CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+    { L"ClearKeyManagementServiceMachine", CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+    { L"ClearKeyManagementServicePort", CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+};
 static const struct column col_sounddevice[] =
 {
     { L"Caption",      CIM_STRING },
@@ -1096,10 +1145,55 @@ struct record_sid
 };
 struct record_softwarelicensingproduct
 {
-    const WCHAR *application_id;
-    int         license_is_addon;
-    UINT32      license_status;
-    const WCHAR *partial_product_key;
+    const WCHAR *ID;
+    const WCHAR *ApplicationID;
+    const WCHAR *Description;
+    const WCHAR *Name;
+    int LicenseIsAddon;
+    UINT32 LicenseStatus;
+    UINT32 LicenseStatusReason;
+    const WCHAR *PartialProductKey;
+    const WCHAR *ProductKeyID;
+    const WCHAR *ProductKeyID2;
+    const WCHAR *EvaluationEndDate;
+    UINT32 GracePeriodRemaining;
+    const WCHAR *KeyManagementServiceLookupDomain;
+    UINT32 VLActivationType;
+    const WCHAR *ADActivationObjectName;
+    const WCHAR *ADActivationObjectDN;
+    const WCHAR *ADActivationCsvlkPid;
+    const WCHAR *ADActivationCsvlkSkuId;
+    UINT32 VLActivationTypeEnabled;
+    const WCHAR *DiscoveredKeyManagementServiceMachineName;
+    UINT32 DiscoveredKeyManagementServiceMachinePort;
+    UINT32 VLActivationInterval;
+    UINT32 VLRenewalInterval;
+    const WCHAR *KeyManagementServiceMachine;
+    UINT32 KeyManagementServicePort;
+    const WCHAR *OfflineInstallationId;
+    /* methods */
+    class_method *set_kms_machine;
+    class_method *set_kms_port;
+    class_method *clear_kms_machine;
+    class_method *clear_kms_port;
+    class_method *activate;
+    class_method *uninstall_product_key;
+};
+struct record_softwarelicensingservice
+{
+    const WCHAR *Version;
+    const WCHAR *ClientMachineID;
+    const WCHAR *KeyManagementServiceMachine;
+    UINT32 KeyManagementServicePort;
+    int KeyManagementServiceHostCaching;
+    /* methods */
+    class_method *install_product_key;
+    class_method *refresh_license_status;
+    class_method *disable_kms_host_caching;
+    class_method *set_kms_machine;
+    class_method *set_kms_port;
+    class_method *clear_kms_machine;
+    class_method *clear_kms_port;
 };
 struct record_sounddevice
 {
@@ -1302,6 +1396,26 @@ static const struct record_param data_param[] =
     { L"Win32_Service", L"ResumeService", -1, L"ReturnValue", CIM_UINT32 },
     { L"Win32_Service", L"StartService", -1, L"ReturnValue", CIM_UINT32 },
     { L"Win32_Service", L"StopService", -1, L"ReturnValue", CIM_UINT32 },
+    { L"SoftwareLicensingService", L"InstallProductKey", 1, L"ProductKey", CIM_STRING },
+    { L"SoftwareLicensingService", L"InstallProductKey", -1, L"ReturnValue", CIM_UINT32 },
+    { L"SoftwareLicensingService", L"RefreshLicenseStatus", -1, L"ReturnValue", CIM_UINT32 },
+    { L"SoftwareLicensingService", L"DisableKeyManagementServiceHostCaching", 1, L"DisableCaching", CIM_BOOLEAN },
+    { L"SoftwareLicensingService", L"DisableKeyManagementServiceHostCaching", -1, L"ReturnValue", CIM_UINT32 },
+    { L"SoftwareLicensingService", L"SetKeyManagementServiceMachine", 1, L"MachineName", CIM_STRING },
+    { L"SoftwareLicensingService", L"SetKeyManagementServiceMachine", -1, L"ReturnValue", CIM_UINT32 },
+    { L"SoftwareLicensingService", L"SetKeyManagementServicePort", 1, L"PortNumber", CIM_UINT32 },
+    { L"SoftwareLicensingService", L"SetKeyManagementServicePort", -1, L"ReturnValue", CIM_UINT32 },
+    { L"SoftwareLicensingService", L"ClearKeyManagementServiceMachine", -1, L"ReturnValue", CIM_UINT32 },
+    { L"SoftwareLicensingService", L"ClearKeyManagementServicePort", -1, L"ReturnValue", CIM_UINT32 },
+    { L"SoftwareLicensingProduct", L"SetKeyManagementServiceMachine", 1, L"MachineName", CIM_STRING },
+    { L"SoftwareLicensingProduct", L"SetKeyManagementServiceMachine", -1, L"ReturnValue", CIM_UINT32 },
+    { L"SoftwareLicensingProduct", L"SetKeyManagementServicePort", 1, L"PortNumber", CIM_UINT32 },
+    { L"SoftwareLicensingProduct", L"SetKeyManagementServicePort", -1, L"ReturnValue", CIM_UINT32 },
+    { L"SoftwareLicensingProduct", L"ClearKeyManagementServiceMachine", -1, L"ReturnValue", CIM_UINT32 },
+    { L"SoftwareLicensingProduct", L"ClearKeyManagementServicePort", -1, L"ReturnValue", CIM_UINT32 },
+    { L"SoftwareLicensingProduct", L"Activate", -1, L"ReturnValue", CIM_UINT32 },
+    { L"SoftwareLicensingProduct", L"UninstallProductKey", 1, L"ProductKeyID", CIM_STRING },
+    { L"SoftwareLicensingProduct", L"UninstallProductKey", -1, L"ReturnValue", CIM_UINT32 },
 };
 
 #define FLAVOR_ID (WBEM_FLAVOR_FLAG_PROPAGATE_TO_INSTANCE | WBEM_FLAVOR_NOT_OVERRIDABLE |\
@@ -1322,11 +1436,6 @@ static const struct record_quickfixengineering data_quickfixengineering[] =
 {
     { L"http://winehq.org", L"Update", L"KB2670838", L"", L"22/2/2022" },
     { L"http://winehq.org", L"Update", L"KB3140245", L"", L"22/2/2022" },
-};
-
-static const struct record_softwarelicensingproduct data_softwarelicensingproduct[] =
-{
-    { L"55c92734-d682-4d71-983e-d6ec3f16059f", 0, 1, L"BEEF0" },
 };
 
 static const struct record_stdregprov data_stdregprov[] =
@@ -1628,6 +1737,332 @@ static WCHAR *get_baseboard_version( const char *buf, UINT len )
     WCHAR *ret = get_smbios_string( SMBIOS_TYPE_BASEBOARD, 0, offsetof(struct smbios_baseboard, version), buf, len );
     if (!ret) return wcsdup( L"1.0" );
     return ret;
+}
+
+/* Installed XrML files describe product editions, not keys or activation.
+ * Read only public metadata from a single license within a licenseGroup. */
+static WCHAR *licensing_guid( const WCHAR *value )
+{
+    WCHAR str[39];
+    GUID guid;
+    if (wcslen( value ) != 38 || *value != '{' || FAILED( CLSIDFromString( value, &guid ) )) return NULL;
+    StringFromGUID2( &guid, str, ARRAY_SIZE(str) );
+    str[37] = 0;
+    return wcsdup( wcslwr( str + 1 ) );
+}
+
+static BOOL read_product( BYTE *data, UINT size, struct record_softwarelicensingproduct *rec )
+{
+    static const WCHAR ns[] = L"http://www.microsoft.com/DRM/XrML2/TM/v2";
+    IXmlReader *reader;
+    IStream *stream;
+    XmlNodeType type;
+    const WCHAR *str;
+    UINT depth;
+    BOOL complete = FALSE;
+
+    if (!(stream = SHCreateMemStream( data, size ))) return FALSE;
+    if (SUCCEEDED( CreateXmlReader( &IID_IXmlReader, (void **)&reader, NULL ) ))
+    {
+        if (SUCCEEDED( IXmlReader_SetInput( reader, (IUnknown *)stream ) ))
+        {
+            while (IXmlReader_Read( reader, &type ) == S_OK)
+            {
+                const WCHAR **dst = NULL;
+                BOOL guid = FALSE;
+
+                if (IXmlReader_GetDepth( reader, &depth ) != S_OK) break;
+                if (type == XmlNodeType_EndElement && depth <= 1 &&
+                    IXmlReader_GetLocalName( reader, &str, NULL ) == S_OK && !wcscmp( str, L"license" ))
+                {
+                    complete = rec->ID && rec->ApplicationID && rec->Name && rec->Description;
+                    break;
+                }
+                if (type != XmlNodeType_Element || IXmlReader_GetLocalName( reader, &str, NULL ) != S_OK ||
+                    wcscmp( str, L"infoStr" ) || IXmlReader_GetNamespaceUri( reader, &str, NULL ) != S_OK ||
+                    wcscmp( str, ns ) || IXmlReader_MoveToAttributeByName( reader, L"name", NULL ) != S_OK) continue;
+                if (IXmlReader_GetValue( reader, &str, NULL ) != S_OK) break;
+                if (!wcscmp( str, L"productSkuId" )) { dst = &rec->ID; guid = TRUE; }
+                else if (!wcscmp( str, L"applicationId" )) { dst = &rec->ApplicationID; guid = TRUE; }
+                else if (!wcscmp( str, L"productName" )) dst = &rec->Name;
+                else if (!wcscmp( str, L"productDescription" )) dst = &rec->Description;
+                IXmlReader_MoveToElement( reader );
+                if (!dst || *dst || IXmlReader_IsEmptyElement( reader )) continue;
+                if (IXmlReader_Read( reader, &type ) != S_OK || type != XmlNodeType_Text ||
+                    IXmlReader_GetValue( reader, &str, NULL ) != S_OK) break;
+                *dst = guid ? licensing_guid( str ) : wcsdup( str );
+                if (!*dst) break;
+                if (rec->ID && rec->ApplicationID && rec->Name && rec->Description)
+                {
+                    complete = TRUE;
+                    break;
+                }
+            }
+        }
+        IXmlReader_Release( reader );
+    }
+    IStream_Release( stream );
+    return complete;
+}
+
+static void populate_slp_live_state( HSLC handle, struct record_softwarelicensingproduct *rec )
+{
+    WCHAR braced[39], kpath[128], apath[128], kmspath[128], buf[256];
+    DWORD bytes, dv;
+    SLID sku, *pkeys = NULL;
+    SL_LICENSING_STATUS *st = NULL;
+    UINT count = 0;
+
+    rec->set_kms_machine       = slp_set_kms_machine;
+    rec->set_kms_port          = slp_set_kms_port;
+    rec->clear_kms_machine     = slp_clear_kms_machine;
+    rec->clear_kms_port        = slp_clear_kms_port;
+    rec->activate              = slp_activate;
+    rec->uninstall_product_key = slp_uninstall_product_key;
+    rec->LicenseStatus         = 0;
+    rec->LicenseStatusReason   = SL_E_PKEY_NOT_INSTALLED;
+    rec->VLActivationInterval  = 120;
+    rec->VLRenewalInterval     = 10080;
+
+    swprintf( braced, ARRAY_SIZE(braced), L"{%s}", rec->ID );
+    if (FAILED( CLSIDFromString( braced, &sku ) )) return;
+
+    if (SUCCEEDED( SLGetInstalledProductKeyIds( handle, &sku, &count, &pkeys ) ) && count)
+    {
+        WCHAR pkey_braced[39];
+        BYTE *val = NULL;
+        UINT vlen = 0;
+        StringFromGUID2( &pkeys[0], pkey_braced, ARRAY_SIZE(pkey_braced) );
+        rec->ProductKeyID = wcsdup( wcslwr( pkey_braced ) );
+        if (SUCCEEDED( SLGetPKeyInformation( handle, &pkeys[0], L"PartialProductKey", NULL, &vlen, &val ) ))
+        {
+            rec->PartialProductKey = wcsdup( (const WCHAR *)val );
+            LocalFree( val );
+        }
+        val = NULL; vlen = 0;
+        if (SUCCEEDED( SLGetPKeyInformation( handle, &pkeys[0], L"ProductKeyID2", NULL, &vlen, &val ) ))
+        {
+            rec->ProductKeyID2 = wcsdup( (const WCHAR *)val );
+            LocalFree( val );
+        }
+    }
+    LocalFree( pkeys );
+
+    count = 0;
+    if (SUCCEEDED( SLGetLicensingStatusInformation( handle, NULL, &sku, NULL, &count, &st ) ) && count)
+    {
+        rec->LicenseStatus = st[0].eStatus;
+        rec->LicenseStatusReason = (UINT32)st[0].hrReason;
+        rec->GracePeriodRemaining = st[0].dwGraceTime;
+        if (st[0].eStatus == SL_LICENSING_STATUS_LICENSED)
+            rec->VLActivationType = 2; /* KMS */
+    }
+    LocalFree( st );
+
+    swprintf( kmspath, ARRAY_SIZE(kmspath), L"Software\\Wine\\Sppc\\Kms\\%s", braced );
+    bytes = sizeof(buf);
+    if (!RegGetValueW( HKEY_LOCAL_MACHINE, kmspath, L"KeyManagementServiceName",
+                       RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, buf, &bytes ) ||
+        (bytes = sizeof(buf), !RegGetValueW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\Sppc\\Kms", L"KeyManagementServiceName",
+                       RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, buf, &bytes )) ||
+        (bytes = sizeof(buf), !RegGetValueW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\OfficeSoftwareProtectionPlatform",
+                       L"KeyManagementServiceName", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, buf, &bytes )))
+    {
+        rec->KeyManagementServiceMachine = wcsdup( buf );
+    }
+
+    bytes = sizeof(dv);
+    if (!RegGetValueW( HKEY_LOCAL_MACHINE, kmspath, L"KeyManagementServicePort",
+                       RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &dv, &bytes ))
+        rec->KeyManagementServicePort = dv;
+    else if ((bytes = sizeof(dv), !RegGetValueW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\Sppc\\Kms",
+                       L"KeyManagementServicePort", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &dv, &bytes )))
+        rec->KeyManagementServicePort = dv;
+    else if ((bytes = sizeof(buf), !RegGetValueW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\OfficeSoftwareProtectionPlatform",
+                       L"KeyManagementServicePort", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, buf, &bytes )))
+        rec->KeyManagementServicePort = wcstoul( buf, NULL, 10 );
+
+    swprintf( apath, ARRAY_SIZE(apath), L"Software\\Wine\\Sppc\\Activation\\%s", braced );
+    bytes = sizeof(dv);
+    if (!RegGetValueW( HKEY_LOCAL_MACHINE, apath, L"VLActivationInterval",
+                       RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &dv, &bytes ) && dv)
+        rec->VLActivationInterval = dv;
+    bytes = sizeof(dv);
+    if (!RegGetValueW( HKEY_LOCAL_MACHINE, apath, L"VLRenewalInterval",
+                       RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &dv, &bytes ) && dv)
+        rec->VLRenewalInterval = dv;
+    bytes = sizeof(buf);
+    if (!RegGetValueW( HKEY_LOCAL_MACHINE, apath, L"KmsHost",
+                       RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, buf, &bytes ))
+        rec->DiscoveredKeyManagementServiceMachineName = wcsdup( buf );
+    bytes = sizeof(dv);
+    if (!RegGetValueW( HKEY_LOCAL_MACHINE, apath, L"KmsPort",
+                       RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &dv, &bytes ))
+        rec->DiscoveredKeyManagementServiceMachinePort = dv;
+    (void)kpath;
+}
+
+static enum fill_status fill_softwarelicensingproduct( struct table *table, const struct expr *cond )
+{
+    enum fill_status status = FILL_STATUS_UNFILTERED;
+    struct record_softwarelicensingproduct *rows, *all = NULL;
+    UINT total = 0, cap = 0, row = 0, i, size;
+    WCHAR name[39];
+    DWORD index, len;
+    HSLC handle;
+    HKEY key;
+    LONG err;
+    SLID id;
+    BYTE *data;
+
+    err = RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\Sppc\\Licenses", 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key );
+    if (err == ERROR_FILE_NOT_FOUND) return status;
+    if (err) return FILL_STATUS_FAILED;
+    if (FAILED( SLOpen( &handle ) ))
+    {
+        RegCloseKey( key );
+        return FILL_STATUS_FAILED;
+    }
+    for (index = 0; ; index++)
+    {
+        struct record_softwarelicensingproduct tmp;
+        BOOL valid;
+        len = ARRAY_SIZE(name);
+        err = RegEnumValueW( key, index, name, &len, NULL, NULL, NULL, NULL );
+        if (err == ERROR_NO_MORE_ITEMS) break;
+        if (err == ERROR_MORE_DATA) continue;
+        if (err) { status = FILL_STATUS_FAILED; break; }
+        if (len != 38 || name[0] != '{' || FAILED( CLSIDFromString( name, &id ) ) ||
+            FAILED( SLGetLicense( handle, &id, &size, &data ) )) continue;
+        memset( &tmp, 0, sizeof(tmp) );
+        valid = read_product( data, size, &tmp );
+        LocalFree( data );
+        if (valid)
+        {
+            for (i = 0; i < total; i++) if (!wcscmp( all[i].ID, tmp.ID )) break;
+            if (i < total)
+            {
+                /* Prefer the richer description that includes "channel". */
+                if (tmp.Description && wcsstr( tmp.Description, L"channel" ) &&
+                    (!all[i].Description || !wcsstr( all[i].Description, L"channel" )))
+                {
+                    free( (void *)all[i].Description );
+                    all[i].Description = tmp.Description;
+                    tmp.Description = NULL;
+                }
+            }
+            else
+            {
+                if (total == cap)
+                {
+                    UINT ncap = cap ? cap * 2 : 16;
+                    struct record_softwarelicensingproduct *na = realloc( all, ncap * sizeof(*na) );
+                    if (!na) { status = FILL_STATUS_FAILED; free( (void *)tmp.ID ); free( (void *)tmp.ApplicationID ); free( (void *)tmp.Name ); free( (void *)tmp.Description ); break; }
+                    all = na;
+                    cap = ncap;
+                }
+                all[total++] = tmp;
+                memset( &tmp, 0, sizeof(tmp) );
+            }
+        }
+        free( (void *)tmp.ID );
+        free( (void *)tmp.ApplicationID );
+        free( (void *)tmp.Name );
+        free( (void *)tmp.Description );
+    }
+
+    for (i = 0; i < total && status != FILL_STATUS_FAILED; i++)
+    {
+        if (!resize_table( table, row + 1, sizeof(*rows) ))
+        {
+            status = FILL_STATUS_FAILED;
+            break;
+        }
+        rows = (struct record_softwarelicensingproduct *)table->data;
+        rows[row] = all[i];
+        memset( &all[i], 0, sizeof(all[i]) );
+        populate_slp_live_state( handle, &rows[row] );
+        if (match_row( table, row, cond, &status )) row++;
+        else free_row_values( table, row );
+    }
+    for (i = 0; i < total; i++)
+    {
+        free( (void *)all[i].ID );
+        free( (void *)all[i].ApplicationID );
+        free( (void *)all[i].Name );
+        free( (void *)all[i].Description );
+    }
+    free( all );
+    SLClose( handle );
+    RegCloseKey( key );
+    table->num_rows = row;
+    return status;
+}
+
+static enum fill_status fill_softwarelicensingservice( struct table *table, const struct expr *cond )
+{
+    static const WCHAR path[] = L"Software\\Microsoft\\OfficeSoftwareProtectionPlatform";
+    static const WCHAR kms_path[] = L"Software\\Wine\\Sppc\\Kms";
+    static const WCHAR cfg_path[] = L"Software\\Wine\\Sppc\\Config";
+    enum fill_status status = FILL_STATUS_UNFILTERED;
+    struct record_softwarelicensingservice *rec;
+    const char *(CDECL *get_version)(void);
+    WCHAR version[128], host[256], port[16];
+    DWORD len, dv = 0;
+    HSLC handle;
+
+    if (!resize_table( table, 1, sizeof(*rec) )) return FILL_STATUS_FAILED;
+    rec = (struct record_softwarelicensingservice *)table->data;
+    memset( rec, 0, sizeof(*rec) );
+    get_version = (void *)GetProcAddress( GetModuleHandleW( L"ntdll.dll" ), "wine_get_version" );
+    /* Describe this provider, not a Windows sppsvc version. */
+    swprintf( version, ARRAY_SIZE(version), L"Wine %hs", get_version ? get_version() : "unknown" );
+    if (!(rec->Version = wcsdup( version ))) return FILL_STATUS_FAILED;
+
+    if (SUCCEEDED( SLOpen( &handle ) ))
+    {
+        BYTE *val = NULL;
+        UINT vlen = 0;
+        if (SUCCEEDED( SLGetServiceInformation( handle, L"ClientMachineID", NULL, &vlen, &val ) ))
+        {
+            rec->ClientMachineID = wcsdup( (const WCHAR *)val );
+            LocalFree( val );
+        }
+        SLClose( handle );
+    }
+
+    len = sizeof(host);
+    if (!RegGetValueW( HKEY_LOCAL_MACHINE, kms_path, L"KeyManagementServiceName",
+                       RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, host, &len ) ||
+        (len = sizeof(host), !RegGetValueW( HKEY_LOCAL_MACHINE, path, L"KeyManagementServiceName",
+                       RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, host, &len )))
+        rec->KeyManagementServiceMachine = wcsdup( host );
+    len = sizeof(dv);
+    if (!RegGetValueW( HKEY_LOCAL_MACHINE, kms_path, L"KeyManagementServicePort",
+                       RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &dv, &len ))
+        rec->KeyManagementServicePort = dv;
+    else if ((len = sizeof(port), !RegGetValueW( HKEY_LOCAL_MACHINE, path, L"KeyManagementServicePort",
+                       RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, port, &len )))
+        rec->KeyManagementServicePort = wcstoul( port, NULL, 10 );
+
+    len = sizeof(dv);
+    if (!RegGetValueW( HKEY_LOCAL_MACHINE, cfg_path, L"DisableKeyManagementServiceHostCaching",
+                       RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &dv, &len ))
+        rec->KeyManagementServiceHostCaching = dv ? 0 : -1;
+    else
+        rec->KeyManagementServiceHostCaching = -1;
+
+    rec->install_product_key        = sls_install_product_key;
+    rec->refresh_license_status     = sls_refresh_license_status;
+    rec->disable_kms_host_caching   = sls_disable_kms_host_caching;
+    rec->set_kms_machine            = sls_set_kms_machine;
+    rec->set_kms_port               = sls_set_kms_port;
+    rec->clear_kms_machine          = sls_clear_kms_machine;
+    rec->clear_kms_port             = sls_clear_kms_port;
+
+    if (match_row( table, 0, cond, &status )) table->num_rows = 1;
+    else free_row_values( table, 0 );
+    return status;
 }
 
 static enum fill_status fill_baseboard( struct table *table, const struct expr *cond )
@@ -5004,7 +5439,8 @@ static struct table cimv2_builtin_classes[] =
     { L"CIM_DataFile", C(col_datafile), 0, 0, NULL, fill_datafile },
     { L"CIM_LogicalDisk", C(col_logicaldisk), 0, 0, NULL, fill_logicaldisk },
     { L"CIM_Processor", C(col_processor), 0, 0, NULL, fill_processor },
-    { L"SoftwareLicensingProduct", C(col_softwarelicensingproduct), D(data_softwarelicensingproduct) },
+    { L"SoftwareLicensingProduct", C(col_softwarelicensingproduct), 0, 0, NULL, fill_softwarelicensingproduct },
+    { L"SoftwareLicensingService", C(col_softwarelicensingservice), 0, 0, NULL, fill_softwarelicensingservice },
     { L"StdRegProv", C(col_stdregprov), D(data_stdregprov) },
     { L"SystemRestore", C(col_sysrestore), D(data_sysrestore) },
     { L"Win32_BIOS", C(col_bios), 0, 0, NULL, fill_bios },

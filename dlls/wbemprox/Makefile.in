@@ -1,5 +1,5 @@
 MODULE    = wbemprox.dll
-IMPORTS   = winspool version iphlpapi setupapi oleaut32 ole32 advapi32 user32 gdi32 ws2_32
+IMPORTS   = winspool version iphlpapi setupapi oleaut32 ole32 advapi32 user32 gdi32 ws2_32 sppc shlwapi xmllite
 
 SOURCES = \
 	builtin.c \
@@ -12,6 +12,7 @@ SOURCES = \
 	security.c \
 	service.c \
 	services.c \
+	sl.c \
 	sysrestore.c \
 	table.c \
 	wbemlocator.c \

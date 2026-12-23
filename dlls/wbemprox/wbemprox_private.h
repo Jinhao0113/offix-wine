@@ -249,6 +249,20 @@ HRESULT create_signature( enum wbm_namespace ns, const WCHAR *, const WCHAR *, e
 
 HRESULT WbemLocator_create(LPVOID *, REFIID);
 HRESULT WbemServices_create(const WCHAR *, IWbemContext *, LPVOID *);
+
+HRESULT sls_install_product_key(IWbemClassObject *, IWbemContext *, IWbemClassObject *, IWbemClassObject **);
+HRESULT sls_refresh_license_status(IWbemClassObject *, IWbemContext *, IWbemClassObject *, IWbemClassObject **);
+HRESULT sls_disable_kms_host_caching(IWbemClassObject *, IWbemContext *, IWbemClassObject *, IWbemClassObject **);
+HRESULT sls_set_kms_machine(IWbemClassObject *, IWbemContext *, IWbemClassObject *, IWbemClassObject **);
+HRESULT sls_set_kms_port(IWbemClassObject *, IWbemContext *, IWbemClassObject *, IWbemClassObject **);
+HRESULT sls_clear_kms_machine(IWbemClassObject *, IWbemContext *, IWbemClassObject *, IWbemClassObject **);
+HRESULT sls_clear_kms_port(IWbemClassObject *, IWbemContext *, IWbemClassObject *, IWbemClassObject **);
+HRESULT slp_set_kms_machine(IWbemClassObject *, IWbemContext *, IWbemClassObject *, IWbemClassObject **);
+HRESULT slp_set_kms_port(IWbemClassObject *, IWbemContext *, IWbemClassObject *, IWbemClassObject **);
+HRESULT slp_clear_kms_machine(IWbemClassObject *, IWbemContext *, IWbemClassObject *, IWbemClassObject **);
+HRESULT slp_clear_kms_port(IWbemClassObject *, IWbemContext *, IWbemClassObject *, IWbemClassObject **);
+HRESULT slp_activate(IWbemClassObject *, IWbemContext *, IWbemClassObject *, IWbemClassObject **);
+HRESULT slp_uninstall_product_key(IWbemClassObject *, IWbemContext *, IWbemClassObject *, IWbemClassObject **);
 HRESULT WbemContext_create(void **, REFIID);
 HRESULT create_class_object(enum wbm_namespace ns, const WCHAR *, IEnumWbemClassObject *, UINT,
                             struct record *, IWbemClassObject **);
