@@ -1,7 +1,11 @@
 EXTRADEFS = -D_SLC_
 MODULE    = sppc.dll
+IMPORTLIB = sppc
+IMPORTS   = advapi32 bcrypt ole32 shlwapi ws2_32 xmllite
 
 EXTRADLLFLAGS = -Wb,--prefer-native
 
 SOURCES = \
+	kms.c \
+	license.c \
 	sppc.c

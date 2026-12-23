@@ -61,7 +61,48 @@ static void test_SLGetWindowsInformationDWORD(void)
 }
 
 
+static void test_license_files(void)
+{
+    static const BYTE invalid[] = "not an XrML license";
+    SLID id = {0};
+    BYTE *blob;
+    HSLC ctx;
+    UINT len;
+    HRESULT hr;
+
+    hr = SLOpen(NULL);
+    ok(hr == E_INVALIDARG, "Unexpected result %#lx.\n", hr);
+    hr = SLOpen(&ctx);
+    ok(hr == S_OK, "Unexpected result %#lx.\n", hr);
+    if (FAILED(hr)) return;
+
+    hr = SLInstallLicense(NULL, sizeof(invalid), invalid, &id);
+    ok(hr == E_INVALIDARG, "Unexpected result %#lx.\n", hr);
+    hr = SLInstallLicense(ctx, 0, invalid, &id);
+    ok(hr == E_INVALIDARG, "Unexpected result %#lx.\n", hr);
+    hr = SLInstallLicense(ctx, sizeof(invalid), NULL, &id);
+    ok(hr == E_INVALIDARG, "Unexpected result %#lx.\n", hr);
+    hr = SLInstallLicense(ctx, sizeof(invalid), invalid, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected result %#lx.\n", hr);
+    hr = SLInstallLicense(ctx, sizeof(invalid), invalid, &id);
+    ok(hr == SL_E_INVALID_LICENSE || hr == SL_E_LUA_ACCESSDENIED || hr == E_ACCESSDENIED,
+       "Unexpected result %#lx.\n", hr);
+    hr = SLGetLicenseFileId(ctx, sizeof(invalid), invalid, &id);
+    ok(hr == SL_E_LICENSE_FILE_NOT_INSTALLED, "Unexpected result %#lx.\n", hr);
+    hr = SLGetLicense(ctx, &id, &len, &blob);
+    ok(hr == SL_E_LICENSE_FILE_NOT_INSTALLED, "Unexpected result %#lx.\n", hr);
+    hr = SLGetLicense(ctx, NULL, &len, &blob);
+    ok(hr == E_INVALIDARG, "Unexpected result %#lx.\n", hr);
+    hr = SLGetLicense(ctx, &id, NULL, &blob);
+    ok(hr == E_INVALIDARG, "Unexpected result %#lx.\n", hr);
+    hr = SLGetLicense(ctx, &id, &len, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected result %#lx.\n", hr);
+    hr = SLClose(ctx);
+    ok(hr == S_OK, "Unexpected result %#lx.\n", hr);
+}
+
 START_TEST(slc)
 {
+    test_license_files();
     test_SLGetWindowsInformationDWORD();
 }

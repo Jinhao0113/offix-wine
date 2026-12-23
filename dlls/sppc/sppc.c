@@ -30,33 +30,6 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(slc);
 
-HRESULT WINAPI SLGetLicensingStatusInformation(HSLC handle, const SLID *app, const SLID *product,
-                                               LPCWSTR name, UINT *count, SL_LICENSING_STATUS **status)
-{
-    FIXME("(%p %p %p %s %p %p) stub\n", handle, app, product, debugstr_w(name), count, status );
-
-    return SL_E_RIGHT_NOT_CONSUMED;
-}
-
-HRESULT WINAPI SLOpen(HSLC *handle)
-{
-    FIXME("(%p) stub\n", handle );
-
-    if (!handle)
-        return E_INVALIDARG;
-
-    *handle = (HSLC)0xdeadbeef;
-
-    return S_OK;
-}
-
-HRESULT WINAPI SLClose(HSLC handle)
-{
-    FIXME("(%p) stub\n", handle );
-
-    return S_OK;
-}
-
 HRESULT WINAPI SLPersistApplicationPolicies(const SLID *app, const SLID *product, DWORD flags)
 {
     FIXME("(%s,%s,%lx) stub\n", wine_dbgstr_guid(app), wine_dbgstr_guid(product), flags);
@@ -65,4 +38,26 @@ HRESULT WINAPI SLPersistApplicationPolicies(const SLID *app, const SLID *product
         return E_INVALIDARG;
 
     return S_OK;
+}
+
+HRESULT WINAPI SLSetAuthenticationData(HSLC handle, UINT size, const BYTE *data)
+{
+    FIXME("(%p,%u,%p) stub\n", handle, size, data);
+
+    if (!handle)
+        return E_INVALIDARG;
+
+    return SL_E_NOT_SUPPORTED;
+}
+
+HRESULT WINAPI SLGetAuthenticationResult(HSLC handle, UINT *size, BYTE **data)
+{
+    FIXME("(%p,%p,%p) stub\n", handle, size, data);
+
+    if (!handle || !size || !data)
+        return E_INVALIDARG;
+
+    *size = 0;
+    *data = NULL;
+    return SL_E_NOT_SUPPORTED;
 }
