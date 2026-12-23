@@ -1758,6 +1758,13 @@ BOOL WINAPI DECLSPEC_HOTPATCH SetEnvironmentVariableW( LPCWSTR name, LPCWSTR val
         return FALSE;
     }
 
+    /* Wine's dcomp.dll stubs DCompositionCreateDevice2 with E_NOTIMPL.
+     * Ignore Office's request to force Window-to-Visual DirectComposition
+     * hosting so WebView2 falls back to standard windowed HWND hosting. */
+    if (value && !wcsicmp( name, L"COREWEBVIEW2_FORCED_HOSTING_MODE" )
+            && !wcsicmp( value, L"COREWEBVIEW2_HOSTING_MODE_WINDOW_TO_VISUAL" ))
+        return TRUE;
+
     RtlInitUnicodeString( &us_name, name );
     if (value)
     {

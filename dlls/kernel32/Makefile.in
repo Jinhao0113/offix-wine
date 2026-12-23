@@ -13,6 +13,7 @@ SOURCES = \
 	debugger.c \
 	file.c \
 	heap.c \
+	home.c \
 	kernel_main.c \
 	locale.c \
 	lzexpand.c \

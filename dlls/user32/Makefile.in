@@ -22,6 +22,7 @@ SOURCES = \
 	dialog.c \
 	edit.c \
 	exticon.c \
+	home_compat.c \
 	hook.c \
 	icontitle.c \
 	input.c \

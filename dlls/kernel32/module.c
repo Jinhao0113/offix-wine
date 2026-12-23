@@ -284,6 +284,15 @@ FARPROC get_proc_address( HMODULE hModule, LPCSTR function )
     {
         ANSI_STRING     str;
 
+        /* Wine does not implement QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC (0x1);
+         * hiding QueueUserAPC2 avoids Office Help aborting with 0xe0000002. */
+        if (!strcmp( function, "QueueUserAPC2" )
+                && (hModule == GetModuleHandleW( L"kernel32.dll" )
+                    || hModule == GetModuleHandleW( L"kernelbase.dll" )))
+        {
+            SetLastError( ERROR_PROC_NOT_FOUND );
+            return NULL;
+        }
         RtlInitAnsiString( &str, function );
         if (!set_ntstatus( LdrGetProcedureAddress( hModule, &str, 0, (void**)&fp ))) return NULL;
     }
