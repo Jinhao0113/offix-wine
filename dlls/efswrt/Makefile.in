@@ -1,0 +1,5 @@
+MODULE    = efswrt.dll
+IMPORTS   = combase uuid
+
+SOURCES = \
+	main.c
