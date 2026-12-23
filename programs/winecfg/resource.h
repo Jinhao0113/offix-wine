@@ -129,6 +129,11 @@
 #define IDC_RES_TRACKBAR                1107
 #define IDC_RES_DPIEDIT                 1108
 #define IDC_RES_FONT_PREVIEW            1109
+#define IDC_D2D_AA_MODE                 1110
+#define IDS_D2D_AA_SHADER               1111
+#define IDS_D2D_AA_MSAA                 1112
+#define IDS_D2D_AA_BOTH                 1113
+#define IDS_D2D_AA_OFF                  1114
 
 /* applications tab */
 #define IDC_APP_LISTVIEW                1200
@@ -181,6 +186,10 @@
 #define IDC_SYSPARAM_COLOR              1419
 #define IDC_SYSPARAM_FONT               1420
 #define IDC_ENABLE_FILE_ASSOCIATIONS    1421
+#define IDC_FILEDIALOG_MODE             1422
+#define IDS_FILEDIALOG_NATIVE           1423
+#define IDS_FILEDIALOG_AUTO             1424
+#define IDS_FILEDIALOG_WINE             1425
 
 #define IDC_SYSPARAMS_BUTTON            8400
 #define IDC_SYSPARAMS_BUTTON_TEXT       8401

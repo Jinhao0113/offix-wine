@@ -1,7 +1,7 @@
 EXTRADEFS = -D_COMDLG32_
 MODULE    = comdlg32.dll
 IMPORTLIB = comdlg32
-IMPORTS   = uuid shell32 shlwapi comctl32 user32 gdi32 advapi32
+IMPORTS   = uxtheme ws2_32 uuid shell32 shlwapi comctl32 user32 gdi32 advapi32
 DELAYIMPORTS = ole32 winspool
 
 VER_FILEDESCRIPTION_STR = "Common Dialog Boxes"
@@ -17,6 +17,7 @@ SOURCES = \
 	filedlgbrowser.c \
 	finddlg.c \
 	fontdlg.c \
+	host_dialog.c \
 	itemdlg.c \
 	pd32_collate.svg \
 	pd32_landscape.svg \

@@ -23,8 +23,8 @@
 #define COBJMACROS
 #include "windef.h"
 #include "winbase.h"
-#include "winuser.h"
 #include "wingdi.h"
+#include "winuser.h"
 #include "winreg.h"
 #include "shlwapi.h"
 
@@ -39,6 +39,7 @@
 #define IDC_NAVBACK          201
 #define IDC_NAVFORWARD       202
 #define IDC_NAVUP            203
+#define IDC_PATH_EDIT        204
 
 #include <initguid.h>
 /* This seems to be another version of IID_IFileDialogCustomize. If
@@ -141,6 +142,9 @@ typedef struct FileDialogImpl {
     HMENU hmenu_opendropdown;
     customctrl cctrl_opendropdown;
     HFONT hfont_opendropdown;
+    HFONT hfont_ui;
+    int top_bar_bottom;
+    int footer_top;
     BOOL opendropdown_has_selection;
     DWORD opendropdown_selection;
 
@@ -1745,10 +1749,18 @@ static void update_layout(FileDialogImpl *This)
     HWND hwnd;
     RECT dialog_rc;
     RECT cancel_rc, dropdown_rc, open_rc;
-    RECT filetype_rc, filename_rc, filenamelabel_rc;
-    RECT toolbar_rc, ebrowser_rc, customctrls_rc;
-    static const UINT vspacing = 4, hspacing = 4;
-    static const UINT min_width = 320, min_height = 200;
+    RECT filetype_rc, filetypelabel_rc, filename_rc, filenamelabel_rc;
+    RECT toolbar_rc, path_rc, ebrowser_rc, customctrls_rc;
+    int hspacing = MulDiv(10, This->dpi_x, USER_DEFAULT_SCREEN_DPI);
+    int vspacing = MulDiv(8, This->dpi_y, USER_DEFAULT_SCREEN_DPI);
+    int row_h = MulDiv(26, This->dpi_y, USER_DEFAULT_SCREEN_DPI);
+    int btn_w = MulDiv(88, This->dpi_x, USER_DEFAULT_SCREEN_DPI);
+    int label_w = MulDiv(86, This->dpi_x, USER_DEFAULT_SCREEN_DPI);
+    int min_width = MulDiv(420, This->dpi_x, USER_DEFAULT_SCREEN_DPI);
+    int min_height = MulDiv(260, This->dpi_y, USER_DEFAULT_SCREEN_DPI);
+    int tb_height, bar_top, bar_bottom, footer_bottom, input_left, input_right;
+    int show_filetype = (This->filterspec_count > 0);
+    int cctrls_h;
     BOOL show_dropdown;
 
     if (!GetClientRect(This->dlg_hwnd, &dialog_rc))
@@ -1763,41 +1775,52 @@ static void update_layout(FileDialogImpl *This)
         return;
     }
 
-    /****
-     * Calculate the size of the dialog and all the parts.
-     */
-
-    /* Cancel button */
-    hwnd = GetDlgItem(This->dlg_hwnd, IDCANCEL);
-    if(hwnd)
+    /* Top navigation bar */
+    bar_top = vspacing;
+    tb_height = row_h;
+    SetRectEmpty(&toolbar_rc);
+    if ((hwnd = GetDlgItem(This->dlg_hwnd, IDC_NAV_TOOLBAR)))
     {
-        int cancel_width, cancel_height;
-        GetWindowRect(hwnd, &cancel_rc);
-        cancel_width = cancel_rc.right - cancel_rc.left;
-        cancel_height = cancel_rc.bottom - cancel_rc.top;
-
-        cancel_rc.left = dialog_rc.right - cancel_width - hspacing;
-        cancel_rc.top = dialog_rc.bottom - cancel_height - vspacing;
-        cancel_rc.right = cancel_rc.left + cancel_width;
-        cancel_rc.bottom = cancel_rc.top + cancel_height;
+        SIZE tb_sz = {0, 0};
+        SendMessageW(hwnd, TB_GETMAXSIZE, 0, (LPARAM)&tb_sz);
+        if (tb_sz.cx <= 0 || tb_sz.cx > dialog_rc.right / 2)
+            tb_sz.cx = MulDiv(96, This->dpi_x, USER_DEFAULT_SCREEN_DPI);
+        tb_height = max(row_h, (int)tb_sz.cy);
+        toolbar_rc.left = hspacing;
+        toolbar_rc.top = bar_top;
+        toolbar_rc.right = toolbar_rc.left + tb_sz.cx;
+        toolbar_rc.bottom = toolbar_rc.top + tb_height;
     }
 
-    /* Open/Save dropdown */
-    show_dropdown = update_open_dropdown(This);
+    path_rc.left = toolbar_rc.right + hspacing;
+    path_rc.top = bar_top + (tb_height - row_h) / 2;
+    path_rc.right = dialog_rc.right - hspacing;
+    path_rc.bottom = path_rc.top + row_h;
+    bar_bottom = max(toolbar_rc.bottom, path_rc.bottom) + vspacing;
+    This->top_bar_bottom = bar_bottom;
 
-    if(show_dropdown)
+    /* Footer buttons (bottom right, Windows 10/11 style) */
+    footer_bottom = dialog_rc.bottom - vspacing;
+
+    cancel_rc.right = dialog_rc.right - hspacing;
+    cancel_rc.bottom = footer_bottom;
+    cancel_rc.top = cancel_rc.bottom - row_h;
+    cancel_rc.left = cancel_rc.right - btn_w;
+    if ((hwnd = GetDlgItem(This->dlg_hwnd, IDCANCEL)))
     {
-        int dropdown_width, dropdown_height;
-        hwnd = GetDlgItem(This->dlg_hwnd, psh1);
+        RECT r;
+        GetWindowRect(hwnd, &r);
+        cancel_rc.left = cancel_rc.right - max(btn_w, (int)(r.right - r.left));
+    }
 
-        GetWindowRect(hwnd, &dropdown_rc);
-        dropdown_width = dropdown_rc.right - dropdown_rc.left;
-        dropdown_height = dropdown_rc.bottom - dropdown_rc.top;
-
-        dropdown_rc.left = cancel_rc.left - dropdown_width - hspacing;
+    show_dropdown = update_open_dropdown(This);
+    if (show_dropdown)
+    {
+        int dw = MulDiv(22, This->dpi_x, USER_DEFAULT_SCREEN_DPI);
+        dropdown_rc.right = cancel_rc.left - hspacing;
+        dropdown_rc.left = dropdown_rc.right - dw;
         dropdown_rc.top = cancel_rc.top;
-        dropdown_rc.right = dropdown_rc.left + dropdown_width;
-        dropdown_rc.bottom = dropdown_rc.top + dropdown_height;
+        dropdown_rc.bottom = cancel_rc.bottom;
     }
     else
     {
@@ -1806,140 +1829,129 @@ static void update_layout(FileDialogImpl *This)
         dropdown_rc.bottom = cancel_rc.bottom;
     }
 
-    /* Open/Save button */
-    hwnd = GetDlgItem(This->dlg_hwnd, IDOK);
-    if(hwnd)
+    open_rc.right = dropdown_rc.left;
+    open_rc.left = open_rc.right - btn_w;
+    open_rc.top = cancel_rc.top;
+    open_rc.bottom = cancel_rc.bottom;
+    if ((hwnd = GetDlgItem(This->dlg_hwnd, IDOK)))
     {
-        int open_width, open_height;
-        GetWindowRect(hwnd, &open_rc);
-        open_width = open_rc.right - open_rc.left;
-        open_height = open_rc.bottom - open_rc.top;
-
-        open_rc.left = dropdown_rc.left - open_width;
-        open_rc.top = dropdown_rc.top;
-        open_rc.right = open_rc.left + open_width;
-        open_rc.bottom = open_rc.top + open_height;
+        RECT r;
+        GetWindowRect(hwnd, &r);
+        open_rc.left = open_rc.right - max(btn_w, (int)(r.right - r.left));
     }
 
-    /* The filetype combobox. */
-    hwnd = GetDlgItem(This->dlg_hwnd, IDC_FILETYPE);
-    if(hwnd)
+    /* Stacked File name + Files of type rows above action buttons */
+    input_left = hspacing + label_w + hspacing;
+    input_right = dialog_rc.right - hspacing;
+
+    if (show_filetype)
     {
-        int filetype_width, filetype_height;
-        GetWindowRect(hwnd, &filetype_rc);
+        filetype_rc.top = cancel_rc.top - vspacing - row_h;
+        filetype_rc.bottom = filetype_rc.top + row_h;
+        filetype_rc.left = input_left;
+        filetype_rc.right = input_right;
 
-        filetype_width = filetype_rc.right - filetype_rc.left;
-        filetype_height = filetype_rc.bottom - filetype_rc.top;
+        filetypelabel_rc.left = hspacing;
+        filetypelabel_rc.right = hspacing + label_w;
+        filetypelabel_rc.top = filetype_rc.top;
+        filetypelabel_rc.bottom = filetype_rc.bottom;
 
-        filetype_rc.right = cancel_rc.right;
-
-        filetype_rc.left = filetype_rc.right - filetype_width;
-        filetype_rc.top = cancel_rc.top - filetype_height - vspacing;
-        filetype_rc.bottom = filetype_rc.top + filetype_height;
-
-        if(!This->filterspec_count)
-            filetype_rc.left = filetype_rc.right;
+        filename_rc.top = filetype_rc.top - vspacing - row_h;
+        filename_rc.bottom = filename_rc.top + row_h;
+    }
+    else
+    {
+        SetRectEmpty(&filetype_rc);
+        SetRectEmpty(&filetypelabel_rc);
+        filename_rc.top = cancel_rc.top - vspacing - row_h;
+        filename_rc.bottom = filename_rc.top + row_h;
     }
 
-    /* Filename label. */
-    hwnd = GetDlgItem(This->dlg_hwnd, IDC_FILENAMESTATIC);
-    if(hwnd)
-    {
-        int filetypelabel_width, filetypelabel_height;
-        GetWindowRect(hwnd, &filenamelabel_rc);
+    filename_rc.left = input_left;
+    filename_rc.right = input_right;
 
-        filetypelabel_width = filenamelabel_rc.right - filenamelabel_rc.left;
-        filetypelabel_height = filenamelabel_rc.bottom - filenamelabel_rc.top;
+    filenamelabel_rc.left = hspacing;
+    filenamelabel_rc.right = hspacing + label_w;
+    filenamelabel_rc.top = filename_rc.top;
+    filenamelabel_rc.bottom = filename_rc.bottom;
 
-        filenamelabel_rc.left = 160; /* FIXME */
-        filenamelabel_rc.top = filetype_rc.top;
-        filenamelabel_rc.right = filenamelabel_rc.left + filetypelabel_width;
-        filenamelabel_rc.bottom = filenamelabel_rc.top + filetypelabel_height;
-    }
+    This->footer_top = filename_rc.top - vspacing;
 
-    /* Filename edit box. */
-    hwnd = GetDlgItem(This->dlg_hwnd, IDC_FILENAME);
-    if(hwnd)
-    {
-        int filename_width, filename_height;
-        GetWindowRect(hwnd, &filename_rc);
-
-        filename_width = filetype_rc.left - filenamelabel_rc.right - hspacing*2;
-        filename_height = filename_rc.bottom - filename_rc.top;
-
-        filename_rc.left = filenamelabel_rc.right + hspacing;
-        filename_rc.top = filetype_rc.top;
-        filename_rc.right = filename_rc.left + filename_width;
-        filename_rc.bottom = filename_rc.top + filename_height;
-    }
-
-    hwnd = GetDlgItem(This->dlg_hwnd, IDC_NAV_TOOLBAR);
-    if(hwnd)
-    {
-        GetWindowRect(hwnd, &toolbar_rc);
-        MapWindowPoints(NULL, This->dlg_hwnd, (POINT*)&toolbar_rc, 2);
-    }
-
-    /* The custom controls */
+    /* Custom controls sit cleanly above footer rows */
     customctrls_rc.left = dialog_rc.left + hspacing;
     customctrls_rc.right = dialog_rc.right - hspacing;
-    customctrls_rc.bottom = filename_rc.top - vspacing;
-    customctrls_rc.top = customctrls_rc.bottom -
-        ctrl_container_resize(This, customctrls_rc.right - customctrls_rc.left);
+    customctrls_rc.bottom = This->footer_top;
+    cctrls_h = ctrl_container_resize(This, customctrls_rc.right - customctrls_rc.left);
+    customctrls_rc.top = customctrls_rc.bottom - cctrls_h;
 
-    /* The ExplorerBrowser control. */
-    ebrowser_rc.left = dialog_rc.left + hspacing;
-    ebrowser_rc.top = toolbar_rc.bottom + vspacing;
-    ebrowser_rc.right = dialog_rc.right - hspacing;
-    ebrowser_rc.bottom = customctrls_rc.top - vspacing;
+    /* ExplorerBrowser fills the center */
+    ebrowser_rc.left = dialog_rc.left;
+    ebrowser_rc.top = bar_bottom + 1;
+    ebrowser_rc.right = dialog_rc.right;
+    ebrowser_rc.bottom = (cctrls_h > 0 ? customctrls_rc.top - vspacing : This->footer_top) - 1;
 
-    /****
-     * Move everything to the right place.
-     */
+    hdwp = BeginDeferWindowPos(10);
 
-    /* FIXME: The Save Dialog uses a slightly different layout. */
-    hdwp = BeginDeferWindowPos(7);
-
-    if(hdwp && This->peb)
+    if (hdwp && This->peb)
         IExplorerBrowser_SetRect(This->peb, &hdwp, ebrowser_rc);
 
-    if(hdwp && This->cctrls_hwnd)
+    if (hdwp && (hwnd = GetDlgItem(This->dlg_hwnd, IDC_NAV_TOOLBAR)))
+        DeferWindowPos(hdwp, hwnd, NULL, toolbar_rc.left, toolbar_rc.top,
+                       toolbar_rc.right - toolbar_rc.left, toolbar_rc.bottom - toolbar_rc.top,
+                       SWP_NOZORDER | SWP_NOACTIVATE);
+
+    if (hdwp && (hwnd = GetDlgItem(This->dlg_hwnd, IDC_PATH_EDIT)))
+        DeferWindowPos(hdwp, hwnd, NULL, path_rc.left, path_rc.top,
+                       max(40, (int)(path_rc.right - path_rc.left)), path_rc.bottom - path_rc.top,
+                       SWP_NOZORDER | SWP_NOACTIVATE);
+
+    if (hdwp && This->cctrls_hwnd)
         DeferWindowPos(hdwp, This->cctrls_hwnd, NULL,
                        customctrls_rc.left, customctrls_rc.top,
                        customctrls_rc.right - customctrls_rc.left, customctrls_rc.bottom - customctrls_rc.top,
                        SWP_NOZORDER | SWP_NOACTIVATE);
 
-    /* The default controls */
-    if(hdwp && (hwnd = GetDlgItem(This->dlg_hwnd, IDC_FILETYPE)) )
-        DeferWindowPos(hdwp, hwnd, NULL, filetype_rc.left, filetype_rc.top, 0, 0,
-                       SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (hdwp && show_filetype && (hwnd = GetDlgItem(This->dlg_hwnd, IDC_FILETYPESTATIC)))
+        DeferWindowPos(hdwp, hwnd, NULL, filetypelabel_rc.left, filetypelabel_rc.top,
+                       filetypelabel_rc.right - filetypelabel_rc.left, filetypelabel_rc.bottom - filetypelabel_rc.top,
+                       SWP_NOZORDER | SWP_NOACTIVATE);
 
-    if(hdwp && (hwnd = GetDlgItem(This->dlg_hwnd, IDC_FILENAME)) )
+    if (hdwp && show_filetype && (hwnd = GetDlgItem(This->dlg_hwnd, IDC_FILETYPE)))
+        DeferWindowPos(hdwp, hwnd, NULL, filetype_rc.left, filetype_rc.top,
+                       filetype_rc.right - filetype_rc.left, filetype_rc.bottom - filetype_rc.top,
+                       SWP_NOZORDER | SWP_NOACTIVATE);
+
+    if (hdwp && (hwnd = GetDlgItem(This->dlg_hwnd, IDC_FILENAME)))
         DeferWindowPos(hdwp, hwnd, NULL, filename_rc.left, filename_rc.top,
                        filename_rc.right - filename_rc.left, filename_rc.bottom - filename_rc.top,
                        SWP_NOZORDER | SWP_NOACTIVATE);
 
-    if(hdwp && (hwnd = GetDlgItem(This->dlg_hwnd, IDC_FILENAMESTATIC)) )
-        DeferWindowPos(hdwp, hwnd, NULL, filenamelabel_rc.left, filenamelabel_rc.top, 0, 0,
-                       SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (hdwp && (hwnd = GetDlgItem(This->dlg_hwnd, IDC_FILENAMESTATIC)))
+        DeferWindowPos(hdwp, hwnd, NULL, filenamelabel_rc.left, filenamelabel_rc.top,
+                       filenamelabel_rc.right - filenamelabel_rc.left, filenamelabel_rc.bottom - filenamelabel_rc.top,
+                       SWP_NOZORDER | SWP_NOACTIVATE);
 
-    if(hdwp && (hwnd = GetDlgItem(This->dlg_hwnd, IDOK)) )
-        DeferWindowPos(hdwp, hwnd, NULL, open_rc.left, open_rc.top, 0, 0,
-                       SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (hdwp && (hwnd = GetDlgItem(This->dlg_hwnd, IDOK)))
+        DeferWindowPos(hdwp, hwnd, NULL, open_rc.left, open_rc.top,
+                       open_rc.right - open_rc.left, open_rc.bottom - open_rc.top,
+                       SWP_NOZORDER | SWP_NOACTIVATE);
 
-    if(hdwp && This->hmenu_opendropdown && (hwnd = GetDlgItem(This->dlg_hwnd, psh1)))
-        DeferWindowPos(hdwp, hwnd, NULL, dropdown_rc.left, dropdown_rc.top, 0, 0,
-                       SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (hdwp && show_dropdown && (hwnd = GetDlgItem(This->dlg_hwnd, psh1)))
+        DeferWindowPos(hdwp, hwnd, NULL, dropdown_rc.left, dropdown_rc.top,
+                       dropdown_rc.right - dropdown_rc.left, dropdown_rc.bottom - dropdown_rc.top,
+                       SWP_NOZORDER | SWP_NOACTIVATE);
 
-    if(hdwp && (hwnd = GetDlgItem(This->dlg_hwnd, IDCANCEL)) )
-        DeferWindowPos(hdwp, hwnd, NULL, cancel_rc.left, cancel_rc.top, 0, 0,
-                       SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (hdwp && (hwnd = GetDlgItem(This->dlg_hwnd, IDCANCEL)))
+        DeferWindowPos(hdwp, hwnd, NULL, cancel_rc.left, cancel_rc.top,
+                       cancel_rc.right - cancel_rc.left, cancel_rc.bottom - cancel_rc.top,
+                       SWP_NOZORDER | SWP_NOACTIVATE);
 
     if(hdwp)
         EndDeferWindowPos(hdwp);
     else
         ERR("Failed to position dialog controls.\n");
 
+    InvalidateRect(This->dlg_hwnd, NULL, TRUE);
     return;
 }
 
@@ -1976,8 +1988,9 @@ static HRESULT init_explorerbrowser(FileDialogImpl *This)
     if(FAILED(hr))
         ERR("Advise (ExplorerBrowser) failed.\n");
 
-    /* Get previous options? */
-    fos.ViewMode = fos.fFlags = 0;
+    /* Default to Details view with navigation pane. */
+    fos.ViewMode = FVM_DETAILS;
+    fos.fFlags = 0;
     if(!(This->options & FOS_ALLOWMULTISELECT))
         fos.fFlags |= FWF_SINGLESEL;
 
@@ -1999,15 +2012,50 @@ static HRESULT init_explorerbrowser(FileDialogImpl *This)
     return S_OK;
 }
 
+static LRESULT CALLBACK path_edit_subclass_proc(HWND hwnd, UINT umessage, WPARAM wparam, LPARAM lparam)
+{
+    WNDPROC orig = (WNDPROC)GetPropW(hwnd, L"itemdlg_oldwndproc");
+
+    /* IsDialogMessage would otherwise activate the default Open/Save button. */
+    if (umessage == WM_GETDLGCODE && wparam == VK_RETURN)
+        return CallWindowProcW(orig, hwnd, umessage, wparam, lparam) | DLGC_WANTMESSAGE;
+    if (umessage == WM_CHAR && wparam == '\r')
+        return 0;
+    if (umessage == WM_KEYDOWN && wparam == VK_RETURN)
+    {
+        FileDialogImpl *This = GetPropW(hwnd, L"itemdlg_This");
+        int len = GetWindowTextLengthW(hwnd);
+        if (This && This->peb && len > 0)
+        {
+            WCHAR *buf = malloc((len + 1) * sizeof(WCHAR));
+            if (buf)
+            {
+                LPITEMIDLIST pidl = NULL;
+                GetWindowTextW(hwnd, buf, len + 1);
+                if (SUCCEEDED(SHParseDisplayName(buf, NULL, &pidl, 0, NULL)) && pidl)
+                {
+                    IExplorerBrowser_BrowseToIDList(This->peb, pidl, SBSP_ABSOLUTE);
+                    ILFree(pidl);
+                }
+                free(buf);
+            }
+        }
+        return 0;
+    }
+    return CallWindowProcW(orig, hwnd, umessage, wparam, lparam);
+}
+
 static void init_toolbar(FileDialogImpl *This, HWND hwnd)
 {
-    HWND htoolbar;
+    HWND htoolbar, hpath;
     TBADDBITMAP tbab;
     TBBUTTON button[3];
     int height;
     int navUpImgIndex;
 
-    htoolbar = CreateWindowExW(0, TOOLBARCLASSNAMEW, NULL, TBSTYLE_FLAT | WS_CHILD | WS_VISIBLE,
+    htoolbar = CreateWindowExW(0, TOOLBARCLASSNAMEW, NULL,
+                               TBSTYLE_FLAT | TBSTYLE_TRANSPARENT | WS_CHILD | WS_VISIBLE |
+                               CCS_NODIVIDER | CCS_NORESIZE | CCS_NOPARENTALIGN,
                                0, 0, 0, 0,
                                hwnd, (HMENU)IDC_NAV_TOOLBAR, NULL, NULL);
 
@@ -2043,6 +2091,58 @@ static void init_toolbar(FileDialogImpl *This, HWND hwnd)
     height = MulDiv(24, This->dpi_y, USER_DEFAULT_SCREEN_DPI);
     SendMessageW(htoolbar, TB_SETBUTTONSIZE, 0, MAKELPARAM(height, height));
     SendMessageW(htoolbar, TB_AUTOSIZE, 0, 0);
+
+    hpath = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                            0, 0, 200, height,
+                            hwnd, (HMENU)IDC_PATH_EDIT, NULL, NULL);
+    if (hpath)
+    {
+        SetPropW(hpath, L"itemdlg_This", This);
+        SetPropW(hpath, L"itemdlg_oldwndproc",
+                 (HANDLE)SetWindowLongPtrW(hpath, GWLP_WNDPROC, (LONG_PTR)path_edit_subclass_proc));
+    }
+}
+
+static void apply_modern_ui_font(FileDialogImpl *This)
+{
+    NONCLIENTMETRICSW ncm;
+    HFONT dlg_font, font = NULL;
+    HWND hpath;
+    static const int ids[] = {
+        IDC_PATH_EDIT, IDC_FILENAMESTATIC, IDC_FILENAME,
+        IDC_FILETYPESTATIC, IDC_FILETYPE, IDOK, IDCANCEL
+    };
+    UINT i;
+
+    dlg_font = (HFONT)SendMessageW(This->dlg_hwnd, WM_GETFONT, 0, 0);
+    hpath = GetDlgItem(This->dlg_hwnd, IDC_PATH_EDIT);
+    if (hpath && dlg_font)
+        SendMessageW(hpath, WM_SETFONT, (WPARAM)dlg_font, TRUE);
+
+    /* Preserve the dialog's MS Shell Dlg font on CJK locales where Wine's
+     * MessageFont (Tahoma) lacks direct glyphs in single-line EDIT controls. */
+    if (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE ||
+        PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_JAPANESE ||
+        PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_KOREAN)
+        return;
+
+    memset(&ncm, 0, sizeof(ncm));
+    ncm.cbSize = sizeof(ncm);
+    if (!SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
+        return;
+
+    font = CreateFontIndirectW(&ncm.lfMessageFont);
+    if (!font) return;
+
+    if (This->hfont_ui) DeleteObject(This->hfont_ui);
+    This->hfont_ui = font;
+
+    for (i = 0; i < ARRAY_SIZE(ids); i++)
+    {
+        HWND hitem = GetDlgItem(This->dlg_hwnd, ids[i]);
+        if (hitem) SendMessageW(hitem, WM_SETFONT, (WPARAM)font, TRUE);
+    }
 }
 
 static void update_control_text(FileDialogImpl *This)
@@ -2113,7 +2213,7 @@ static LRESULT on_wm_initdialog(HWND hwnd, LPARAM lParam)
     if(hitem) ShowWindow(hitem, SW_HIDE);
 
     hitem = GetDlgItem(This->dlg_hwnd, IDC_FILETYPESTATIC);
-    if(hitem) ShowWindow(hitem, SW_HIDE);
+    if(hitem) ShowWindow(hitem, This->filterspec_count ? SW_SHOW : SW_HIDE);
 
     /* Fill filetypes combobox, or hide it. */
     hitem = GetDlgItem(This->dlg_hwnd, IDC_FILETYPE);
@@ -2183,8 +2283,9 @@ static LRESULT on_wm_initdialog(HWND hwnd, LPARAM lParam)
     }
 
     ctrl_container_reparent(This, This->dlg_hwnd);
-    init_explorerbrowser(This);
     init_toolbar(This, hwnd);
+    apply_modern_ui_font(This);
+    init_explorerbrowser(This);
     update_control_text(This);
     update_layout(This);
 
@@ -2208,9 +2309,9 @@ static LRESULT on_wm_getminmaxinfo(FileDialogImpl *This, LPARAM lparam)
     MINMAXINFO *mmi = (MINMAXINFO*)lparam;
     TRACE("%p (%p)\n", This, mmi);
 
-    /* FIXME */
-    mmi->ptMinTrackSize.x = 640;
-    mmi->ptMinTrackSize.y = 480;
+    /* Scale minimum window size for HiDPI displays. */
+    mmi->ptMinTrackSize.x = MulDiv(560, This->dpi_x, USER_DEFAULT_SCREEN_DPI);
+    mmi->ptMinTrackSize.y = MulDiv(360, This->dpi_y, USER_DEFAULT_SCREEN_DPI);
 
     return FALSE;
 }
@@ -2231,6 +2332,9 @@ static LRESULT on_wm_destroy(FileDialogImpl *This)
 
     DeleteObject(This->hfont_opendropdown);
     This->hfont_opendropdown = NULL;
+
+    DeleteObject(This->hfont_ui);
+    This->hfont_ui = NULL;
 
     return TRUE;
 }
@@ -2353,6 +2457,35 @@ static LRESULT on_wm_command(FileDialogImpl *This, WPARAM wparam, LPARAM lparam)
     return FALSE;
 }
 
+static LRESULT on_wm_paint(FileDialogImpl *This)
+{
+    PAINTSTRUCT ps;
+    HDC hdc;
+    RECT rc;
+    HPEN pen, old_pen;
+
+    hdc = BeginPaint(This->dlg_hwnd, &ps);
+    GetClientRect(This->dlg_hwnd, &rc);
+    pen = CreatePen(PS_SOLID, 1, RGB(218, 220, 224));
+    old_pen = SelectObject(hdc, pen);
+
+    if (This->top_bar_bottom > 0)
+    {
+        MoveToEx(hdc, 0, This->top_bar_bottom, NULL);
+        LineTo(hdc, rc.right, This->top_bar_bottom);
+    }
+    if (This->footer_top > 0)
+    {
+        MoveToEx(hdc, 0, This->footer_top, NULL);
+        LineTo(hdc, rc.right, This->footer_top);
+    }
+
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen);
+    EndPaint(This->dlg_hwnd, &ps);
+    return TRUE;
+}
+
 static INT_PTR CALLBACK itemdlg_dlgproc(HWND hwnd, UINT umessage, WPARAM wparam, LPARAM lparam)
 {
     FileDialogImpl *This = (FileDialogImpl*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -2363,6 +2496,7 @@ static INT_PTR CALLBACK itemdlg_dlgproc(HWND hwnd, UINT umessage, WPARAM wparam,
     case WM_COMMAND:          return on_wm_command(This, wparam, lparam);
     case WM_SIZE:             return on_wm_size(This);
     case WM_GETMINMAXINFO:    return on_wm_getminmaxinfo(This, lparam);
+    case WM_PAINT:            return on_wm_paint(This);
     case WM_DESTROY:          return on_wm_destroy(This);
     }
 
@@ -2517,6 +2651,7 @@ static ULONG WINAPI IFileDialog2_fnRelease(IFileDialog2 *iface)
 
         DestroyMenu(This->hmenu_opendropdown);
         DeleteObject(This->hfont_opendropdown);
+        DeleteObject(This->hfont_ui);
 
         free(This);
     }
@@ -2524,12 +2659,200 @@ static ULONG WINAPI IFileDialog2_fnRelease(IFileDialog2 *iface)
     return ref;
 }
 
+static HRESULT try_host_file_dialog(FileDialogImpl *This, HWND hwndOwner, BOOL *handled)
+{
+    enum host_dialog_mode mode;
+    struct host_dialog_params params;
+    struct host_dialog_result res;
+    enum host_dialog_status status;
+    IShellItem *psi_init;
+    LPWSTR init_folder = NULL;
+    BOOL has_custom;
+    HRESULT hr = E_FAIL;
+
+    *handled = FALSE;
+    mode = host_dialog_get_mode();
+    if (mode == HOST_DLG_MODE_WINE)
+        return E_FAIL;
+
+    has_custom = !list_empty(&This->cctrls) || This->hmenu_opendropdown != NULL;
+    if (mode == HOST_DLG_MODE_AUTO && has_custom)
+        return E_FAIL;
+
+    psi_init = This->psi_setfolder ? This->psi_setfolder : This->psi_defaultfolder;
+    if (psi_init)
+        IShellItem_GetDisplayName(psi_init, SIGDN_FILESYSPATH, &init_folder);
+
+    memset(&params, 0, sizeof(params));
+    params.owner = hwndOwner;
+    if (This->options & FOS_PICKFOLDERS)
+        params.mode = "folder";
+    else if (This->dlg_type == ITEMDLG_TYPE_SAVE)
+        params.mode = "save";
+    else
+        params.mode = "open";
+    params.title = This->custom_title;
+    params.accept_label = This->custom_okbutton;
+    params.multiple = (This->dlg_type == ITEMDLG_TYPE_OPEN) && !(This->options & FOS_PICKFOLDERS) &&
+                      (This->options & FOS_ALLOWMULTISELECT);
+    params.initial_folder = init_folder;
+    params.current_name = This->set_filename;
+    params.filters = This->filterspecs;
+    params.filter_count = This->filterspec_count;
+    params.current_filter_index = This->filterspec_count ? (int)This->filetypeindex : -1;
+    params.has_custom_controls = has_custom;
+    params.allow_fallback_switch = TRUE;
+
+    status = host_dialog_show(&params, &res);
+    CoTaskMemFree(init_folder);
+
+    if (status == HOST_DLG_FALLBACK)
+        return E_FAIL;
+
+    if (status == HOST_DLG_CANCEL)
+    {
+        *handled = TRUE;
+        return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    }
+
+    if (res.filter_index >= 0 && (UINT)res.filter_index < This->filterspec_count &&
+        (UINT)res.filter_index != This->filetypeindex)
+    {
+        This->filetypeindex = (UINT)res.filter_index;
+        set_current_filter(This, This->filterspecs[This->filetypeindex].pszSpec);
+        events_OnTypeChange(This);
+    }
+
+    if (status == HOST_DLG_ADVANCED)
+    {
+        /* Carry the draft over without accepting it or firing OnFileOk. */
+        WCHAR *path = res.paths[0];
+        IShellItem *folder;
+
+        set_file_name(This, PathFindFileNameW(path));
+        if (PathRemoveFileSpecW(path) &&
+            SUCCEEDED(SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&folder)))
+        {
+            IFileDialog2_SetFolder(&This->IFileDialog2_iface, folder);
+            IShellItem_Release(folder);
+        }
+        host_dialog_free_result(&res);
+        return E_FAIL;
+    }
+
+    {
+        LPITEMIDLIST *pidla;
+        IShellFolder *psf_desktop = NULL;
+        UINT i;
+
+        pidla = calloc(res.path_count, sizeof(*pidla));
+        if (!pidla)
+        {
+            host_dialog_free_result(&res);
+            return E_FAIL;
+        }
+
+        for (i = 0; i < res.path_count; i++)
+        {
+            WCHAR canon[MAX_PATH];
+            lstrcpynW(canon, res.paths[i], ARRAY_SIZE(canon));
+
+            if (This->dlg_type == ITEMDLG_TYPE_SAVE && !(This->options & FOS_PICKFOLDERS))
+            {
+                WCHAR extbuf[MAX_PATH], *newext = NULL;
+                if (This->current_filter)
+                    newext = get_first_ext_from_spec(extbuf, This->current_filter);
+                if (!newext && This->default_ext)
+                {
+                    swprintf(extbuf, ARRAY_SIZE(extbuf), L".%s", This->default_ext);
+                    newext = extbuf;
+                }
+                if (newext)
+                {
+                    WCHAR *ext = PathFindExtensionW(canon);
+                    BOOL need_ext = (!ext || !ext[0]);
+                    if ((This->options & FOS_STRICTFILETYPES) && ext && lstrcmpiW(ext, newext))
+                        need_ext = TRUE;
+                    if (need_ext && lstrlenW(canon) + lstrlenW(newext) < MAX_PATH)
+                        lstrcatW(canon, newext);
+                }
+            }
+
+            if (i == 0)
+            {
+                WCHAR parent_dir[MAX_PATH];
+                IShellItem *psi_parent = NULL;
+                lstrcpynW(parent_dir, canon, ARRAY_SIZE(parent_dir));
+                if (!(This->options & FOS_PICKFOLDERS))
+                    PathRemoveFileSpecW(parent_dir);
+                if (SUCCEEDED(SHCreateItemFromParsingName(parent_dir, NULL, &IID_IShellItem, (void **)&psi_parent)))
+                {
+                    if (This->psi_folder) IShellItem_Release(This->psi_folder);
+                    This->psi_folder = psi_parent;
+                }
+            }
+
+            pidla[i] = SHSimpleIDListFromPath(canon);
+        }
+
+        hr = SHGetDesktopFolder(&psf_desktop);
+        if (SUCCEEDED(hr))
+        {
+            if (This->psia_results)
+            {
+                IShellItemArray_Release(This->psia_results);
+                This->psia_results = NULL;
+            }
+            if (This->psia_selection)
+            {
+                IShellItemArray_Release(This->psia_selection);
+                This->psia_selection = NULL;
+            }
+            hr = SHCreateShellItemArray(NULL, psf_desktop, res.path_count,
+                                        (PCUITEMID_CHILD_ARRAY)pidla, &This->psia_results);
+            if (SUCCEEDED(hr))
+                SHCreateShellItemArray(NULL, psf_desktop, res.path_count,
+                                       (PCUITEMID_CHILD_ARRAY)pidla, &This->psia_selection);
+            IShellFolder_Release(psf_desktop);
+        }
+
+        for (i = 0; i < res.path_count; i++)
+            ILFree(pidla[i]);
+        free(pidla);
+    }
+
+    host_dialog_free_result(&res);
+
+    if (FAILED(hr))
+        return E_FAIL;
+
+    if (events_OnFileOk(This) == S_OK)
+    {
+        *handled = TRUE;
+        return S_OK;
+    }
+
+    /* Application rejected the selected file (S_FALSE): fall back cleanly. */
+    if (This->psia_results)
+    {
+        IShellItemArray_Release(This->psia_results);
+        This->psia_results = NULL;
+    }
+    return E_FAIL;
+}
+
 static HRESULT WINAPI IFileDialog2_fnShow(IFileDialog2 *iface, HWND hwndOwner)
 {
     FileDialogImpl *This = impl_from_IFileDialog2(iface);
+    BOOL handled = FALSE;
+    HRESULT hr;
     TRACE("%p (%p)\n", iface, hwndOwner);
 
     This->opendropdown_has_selection = FALSE;
+
+    hr = try_host_file_dialog(This, hwndOwner, &handled);
+    if (handled)
+        return hr;
 
     return create_dialog(This, hwndOwner);
 }
@@ -3539,6 +3862,22 @@ static HRESULT WINAPI IExplorerBrowserEvents_fnOnNavigationComplete(IExplorerBro
     {
         ERR("Failed to get the current folder.\n");
         This->psi_folder = NULL;
+    }
+
+    if (This->dlg_hwnd && This->psi_folder)
+    {
+        HWND hpath = GetDlgItem(This->dlg_hwnd, IDC_PATH_EDIT);
+        if (hpath)
+        {
+            LPWSTR name = NULL;
+            if (FAILED(IShellItem_GetDisplayName(This->psi_folder, SIGDN_FILESYSPATH, &name)))
+                IShellItem_GetDisplayName(This->psi_folder, SIGDN_NORMALDISPLAY, &name);
+            if (name)
+            {
+                SetWindowTextW(hpath, name);
+                CoTaskMemFree(name);
+            }
+        }
     }
 
     events_OnFolderChange(This);

@@ -20607,3 +20607,36 @@ msgstr ""
 "[/D | /D:m-d-y] 拷贝在指定时间后创建或修改的文件。\n"
 "\t\t如果没有提供日期，将会只拷贝目标位置中比源位置旧的文件。\n"
 "\n"
+
+msgid "Direct2D antialiasing"
+msgstr "Direct2D 抗锯齿"
+
+msgid "Shape &antialiasing:"
+msgstr "形状抗锯齿(&A):"
+
+msgid "Shader (analytical)"
+msgstr "着色器抗锯齿 (推荐)"
+
+msgid "4x MSAA"
+msgstr "4x MSAA 多重采样"
+
+msgid "Shader + 4x MSAA"
+msgstr "着色器 + 4x MSAA"
+
+msgid "Off (Wine default)"
+msgstr "关闭 (Wine 默认)"
+
+msgid "File dialogs"
+msgstr "文件对话框"
+
+msgid "File &dialogs:"
+msgstr "对话框模式(&D):"
+
+msgid "Ubuntu native file manager (Recommended)"
+msgstr "Ubuntu 原生文件管理器 (推荐)"
+
+msgid "Auto (native when no custom controls)"
+msgstr "智能切换 (仅无扩展控件时用原生)"
+
+msgid "Wine built-in dialog (classic fallback)"
+msgstr "Wine 内置窗口 (经典兼容)"

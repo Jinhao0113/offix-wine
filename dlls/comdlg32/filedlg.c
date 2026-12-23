@@ -4307,6 +4307,166 @@ static inline BOOL is_win16_looks(DWORD flags)
             !(flags & OFN_EXPLORER));
 }
 
+static BOOL try_host_ofnW(OPENFILENAMEW *ofn, BOOL is_save, BOOL *ret_val)
+{
+    enum host_dialog_mode mode;
+    struct host_dialog_params params;
+    struct host_dialog_result res;
+    enum host_dialog_status status;
+    COMDLG_FILTERSPEC *specs = NULL;
+    UINT spec_count = 0;
+
+    if (!ofn || !ofn->lpstrFile || ofn->nMaxFile == 0)
+        return FALSE;
+    if (ofn->Flags & (OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE))
+        return FALSE;
+
+    mode = host_dialog_get_mode();
+    if (mode == HOST_DLG_MODE_WINE)
+        return FALSE;
+    if (mode == HOST_DLG_MODE_AUTO && (ofn->Flags & OFN_ENABLEHOOK))
+        return FALSE;
+
+    if (ofn->lpstrFilter)
+    {
+        const WCHAR *p = ofn->lpstrFilter;
+        while (*p)
+        {
+            const WCHAR *name = p;
+            const WCHAR *spec;
+            COMDLG_FILTERSPEC *tmp;
+            p += lstrlenW(p) + 1;
+            if (!*p) break;
+            spec = p;
+            p += lstrlenW(p) + 1;
+            tmp = realloc(specs, (spec_count + 1) * sizeof(*specs));
+            if (!tmp) break;
+            specs = tmp;
+            specs[spec_count].pszName = name;
+            specs[spec_count].pszSpec = spec;
+            spec_count++;
+        }
+    }
+
+    memset(&params, 0, sizeof(params));
+    params.owner = ofn->hwndOwner;
+    params.mode = is_save ? "save" : "open";
+    params.title = ofn->lpstrTitle;
+    params.multiple = !is_save && (ofn->Flags & OFN_ALLOWMULTISELECT) && (ofn->Flags & OFN_EXPLORER);
+    params.initial_folder = ofn->lpstrInitialDir;
+    params.current_name = ofn->lpstrFile;
+    params.filters = specs;
+    params.filter_count = spec_count;
+    params.current_filter_index = (spec_count && ofn->nFilterIndex >= 1 && ofn->nFilterIndex <= spec_count)
+                                  ? (int)(ofn->nFilterIndex - 1) : (spec_count ? 0 : -1);
+    params.has_custom_controls = (ofn->Flags & OFN_ENABLEHOOK) != 0;
+    params.allow_fallback_switch = TRUE;
+
+    status = host_dialog_show(&params, &res);
+    free(specs);
+
+    if (status == HOST_DLG_ADVANCED)
+    {
+        if (is_save && lstrlenW(res.paths[0]) < ofn->nMaxFile)
+            lstrcpyW(ofn->lpstrFile, res.paths[0]);
+        host_dialog_free_result(&res);
+        return FALSE;
+    }
+
+    if (status == HOST_DLG_FALLBACK)
+        return FALSE;
+
+    if (status == HOST_DLG_CANCEL)
+    {
+        COMDLG32_SetCommDlgExtendedError(0);
+        *ret_val = FALSE;
+        return TRUE;
+    }
+
+    if (res.filter_index >= 0 && (UINT)res.filter_index < spec_count)
+        ofn->nFilterIndex = (DWORD)res.filter_index + 1;
+
+    if (res.path_count == 1)
+    {
+        WCHAR buf[MAX_PATH];
+        const WCHAR *file_part, *ext_part;
+        DWORD needed;
+
+        lstrcpynW(buf, res.paths[0], ARRAY_SIZE(buf));
+        if (is_save && ofn->lpstrDefExt && ofn->lpstrDefExt[0])
+        {
+            ext_part = PathFindExtensionW(buf);
+            if (!ext_part || !ext_part[0])
+            {
+                if (lstrlenW(buf) + 1 + lstrlenW(ofn->lpstrDefExt) < (int)ARRAY_SIZE(buf))
+                {
+                    lstrcatW(buf, L".");
+                    lstrcatW(buf, ofn->lpstrDefExt);
+                }
+            }
+        }
+        needed = (DWORD)lstrlenW(buf) + 1;
+        if (needed > ofn->nMaxFile)
+        {
+            host_dialog_free_result(&res);
+            COMDLG32_SetCommDlgExtendedError(FNERR_BUFFERTOOSMALL);
+            *ret_val = FALSE;
+            return TRUE;
+        }
+        lstrcpyW(ofn->lpstrFile, buf);
+        file_part = PathFindFileNameW(ofn->lpstrFile);
+        ofn->nFileOffset = (WORD)(file_part - ofn->lpstrFile);
+        ext_part = PathFindExtensionW(ofn->lpstrFile);
+        ofn->nFileExtension = (ext_part && ext_part[0] == '.') ? (WORD)(ext_part - ofn->lpstrFile + 1) : 0;
+        if (ofn->lpstrFileTitle && ofn->nMaxFileTitle > 0)
+            lstrcpynW(ofn->lpstrFileTitle, file_part, ofn->nMaxFileTitle);
+    }
+    else
+    {
+        /* Multi-select Explorer format: dir\0file1\0file2\0\0 */
+        WCHAR dir[MAX_PATH];
+        DWORD pos = 0, dir_len, i;
+
+        lstrcpynW(dir, res.paths[0], ARRAY_SIZE(dir));
+        PathRemoveFileSpecW(dir);
+        dir_len = (DWORD)lstrlenW(dir);
+        if (dir_len + 2 > ofn->nMaxFile)
+        {
+            host_dialog_free_result(&res);
+            COMDLG32_SetCommDlgExtendedError(FNERR_BUFFERTOOSMALL);
+            *ret_val = FALSE;
+            return TRUE;
+        }
+        memcpy(ofn->lpstrFile, dir, (dir_len + 1) * sizeof(WCHAR));
+        pos = dir_len + 1;
+        for (i = 0; i < res.path_count; i++)
+        {
+            const WCHAR *name = PathFindFileNameW(res.paths[i]);
+            DWORD nlen = (DWORD)lstrlenW(name);
+            if (pos + nlen + 2 > ofn->nMaxFile)
+            {
+                host_dialog_free_result(&res);
+                COMDLG32_SetCommDlgExtendedError(FNERR_BUFFERTOOSMALL);
+                *ret_val = FALSE;
+                return TRUE;
+            }
+            memcpy(ofn->lpstrFile + pos, name, (nlen + 1) * sizeof(WCHAR));
+            pos += nlen + 1;
+        }
+        ofn->lpstrFile[pos] = 0;
+        ofn->nFileOffset = (WORD)(dir_len + 1);
+        {
+            const WCHAR *ext = PathFindExtensionW(ofn->lpstrFile + ofn->nFileOffset);
+            ofn->nFileExtension = (ext && ext[0] == '.') ? (WORD)(ext - ofn->lpstrFile + 1) : 0;
+        }
+    }
+
+    host_dialog_free_result(&res);
+    COMDLG32_SetCommDlgExtendedError(0);
+    *ret_val = TRUE;
+    return TRUE;
+}
+
 /* ------------------ APIs ---------------------- */
 
 /***********************************************************************
@@ -4372,7 +4532,11 @@ BOOL WINAPI GetOpenFileNameW(OPENFILENAMEW *ofn)
         return GetFileName31W(ofn, OPEN_DIALOG);
     else
     {
+        BOOL ret = FALSE;
         FileOpenDlgInfos info;
+
+        if (try_host_ofnW(ofn, FALSE, &ret))
+            return ret;
 
         init_filedlg_infoW(ofn, &info);
         return GetFileDialog95(&info, OPEN_DIALOG);
@@ -4432,7 +4596,11 @@ BOOL WINAPI GetSaveFileNameW(
         return GetFileName31W(ofn, SAVE_DIALOG);
     else
     {
+        BOOL ret = FALSE;
         FileOpenDlgInfos info;
+
+        if (try_host_ofnW(ofn, TRUE, &ret))
+            return ret;
 
         init_filedlg_infoW(ofn, &info);
         return GetFileDialog95(&info, SAVE_DIALOG);

@@ -1141,6 +1141,53 @@ static void update_mime_types(HWND hDlg)
     set_reg_key(config_key, keypath(L"FileOpenAssociations"), L"Enable", state);
 }
 
+static const struct
+{
+    UINT str_id;
+    const WCHAR *reg_val;
+} filedialog_modes[] =
+{
+    { IDS_FILEDIALOG_NATIVE, L"native" },
+    { IDS_FILEDIALOG_AUTO,   L"auto" },
+    { IDS_FILEDIALOG_WINE,   L"wine" },
+};
+
+static void init_file_dialog_mode(HWND hDlg)
+{
+    HWND combo = GetDlgItem(hDlg, IDC_FILEDIALOG_MODE);
+    WCHAR *buf;
+    int sel = 0;
+    UINT i;
+
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    for (i = 0; i < ARRAY_SIZE(filedialog_modes); i++)
+    {
+        WCHAR *label = load_string(filedialog_modes[i].str_id);
+        SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)label);
+        free(label);
+    }
+
+    buf = get_reg_key(config_key, L"FileDialog", L"Mode", L"native");
+    for (i = 0; i < ARRAY_SIZE(filedialog_modes); i++)
+    {
+        if (!wcsicmp(buf, filedialog_modes[i].reg_val))
+        {
+            sel = i;
+            break;
+        }
+    }
+    free(buf);
+    SendMessageW(combo, CB_SETCURSEL, sel, 0);
+}
+
+static void on_file_dialog_mode_changed(HWND hDlg)
+{
+    int sel = SendDlgItemMessageW(hDlg, IDC_FILEDIALOG_MODE, CB_GETCURSEL, 0, 0);
+
+    if (sel >= 0 && sel < (int)ARRAY_SIZE(filedialog_modes))
+        set_reg_key(config_key, L"FileDialog", L"Mode", filedialog_modes[sel].reg_val);
+}
+
 static BOOL CALLBACK update_window_pos_proc(HWND hwnd, LPARAM lp)
 {
     RECT rect;
@@ -1169,6 +1216,7 @@ ThemeDlgProc (HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
             update_shell_folder_listview(hDlg);
             read_sysparams(hDlg);
             init_mime_types(hDlg);
+            init_file_dialog_mode(hDlg);
             init_dialog(hDlg);
             break;
 
@@ -1191,6 +1239,7 @@ ThemeDlgProc (HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
                         case IDC_THEME_COLORCOMBO: /* fall through */
                         case IDC_THEME_SIZECOMBO: theme_dirty = TRUE; break;
                         case IDC_SYSPARAM_COMBO: on_sysparam_change(hDlg); return FALSE;
+                        case IDC_FILEDIALOG_MODE: on_file_dialog_mode_changed(hDlg); break;
                     }
                     SendMessageW(GetParent(hDlg), PSM_CHANGED, 0, 0);
                     break;

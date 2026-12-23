@@ -43,6 +43,60 @@ WINE_DEFAULT_DEBUG_CHANNEL(winecfg);
 
 static const UINT dpi_values[] = { 96, 120, 144, 168, 192, 216, 240, 288, 336, 384, 432, 480 };
 
+static const struct
+{
+    UINT str_id;
+    const WCHAR *reg_val;
+} d2d_aa_modes[] =
+{
+    { IDS_D2D_AA_SHADER, L"shader" },
+    { IDS_D2D_AA_MSAA,   L"msaa" },
+    { IDS_D2D_AA_BOTH,   L"both" },
+    { IDS_D2D_AA_OFF,    L"off" },
+};
+
+static void init_d2d_aa_combo(HWND dialog)
+{
+    HWND combo = GetDlgItem(dialog, IDC_D2D_AA_MODE);
+    UINT i;
+
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    for (i = 0; i < ARRAY_SIZE(d2d_aa_modes); i++)
+    {
+        WCHAR *label = load_string(d2d_aa_modes[i].str_id);
+        SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)label);
+        free(label);
+    }
+}
+
+static void update_d2d_aa_combo(HWND dialog)
+{
+    HWND combo = GetDlgItem(dialog, IDC_D2D_AA_MODE);
+    WCHAR *buf;
+    int sel = 0;
+    UINT i;
+
+    buf = get_reg_key(config_key, keypath(L"Direct2D"), L"AntialiasMode", L"shader");
+    for (i = 0; i < ARRAY_SIZE(d2d_aa_modes); i++)
+    {
+        if (!wcsicmp(buf, d2d_aa_modes[i].reg_val))
+        {
+            sel = i;
+            break;
+        }
+    }
+    free(buf);
+    SendMessageW(combo, CB_SETCURSEL, sel, 0);
+}
+
+static void on_d2d_aa_mode_changed(HWND dialog)
+{
+    int sel = SendDlgItemMessageW(dialog, IDC_D2D_AA_MODE, CB_GETCURSEL, 0, 0);
+
+    if (sel >= 0 && sel < (int)ARRAY_SIZE(d2d_aa_modes))
+        set_reg_key(config_key, keypath(L"Direct2D"), L"AntialiasMode", d2d_aa_modes[sel].reg_val);
+}
+
 static BOOL updating_ui;
 
 /* convert the x11 desktop key to the new explorer config */
@@ -158,6 +212,8 @@ static void init_dialog(HWND dialog)
     else
 	CheckDlgButton(dialog, IDC_ENABLE_DECORATED, BST_UNCHECKED);
     free(buf);
+
+    update_d2d_aa_combo(dialog);
 
     updating_ui = FALSE;
 }
@@ -344,6 +400,7 @@ GraphDlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
 	    init_dpi_editbox(hDlg);
 	    init_trackbar(hDlg);
             update_font_preview(hDlg);
+            init_d2d_aa_combo(hDlg);
 	    break;
 
         case WM_SHOWWINDOW:
@@ -386,7 +443,10 @@ GraphDlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
 		    break;
 		}
 		case CBN_SELCHANGE: {
+		    if (updating_ui) break;
 		    SendMessageW(GetParent(hDlg), PSM_CHANGED, 0, 0);
+		    if (LOWORD(wParam) == IDC_D2D_AA_MODE)
+			on_d2d_aa_mode_changed(hDlg);
 		    break;
 		}
 		    

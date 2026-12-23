@@ -186,4 +186,45 @@ extern BOOL GetFileName31W( OPENFILENAMEW *lpofn, UINT dlgType );
 #define ONOPEN_OPEN   2
 #define ONOPEN_SEARCH 3
 
+/* Host-side Ubuntu native file dialog bridge */
+enum host_dialog_mode {
+    HOST_DLG_MODE_NATIVE,
+    HOST_DLG_MODE_AUTO,
+    HOST_DLG_MODE_WINE
+};
+
+enum host_dialog_status {
+    HOST_DLG_OK,
+    HOST_DLG_CANCEL,
+    HOST_DLG_ADVANCED,
+    HOST_DLG_FALLBACK
+};
+
+struct host_dialog_params {
+    HWND owner;
+    const char *mode; /* "open", "save", or "folder" */
+    const WCHAR *title;
+    const WCHAR *accept_label;
+    BOOL multiple;
+    const WCHAR *initial_folder;
+    const WCHAR *current_name;
+    const COMDLG_FILTERSPEC *filters;
+    UINT filter_count;
+    int current_filter_index;
+    BOOL has_custom_controls;
+    BOOL allow_fallback_switch;
+};
+
+struct host_dialog_result {
+    enum host_dialog_status status;
+    WCHAR **paths;
+    UINT path_count;
+    int filter_index;
+};
+
+enum host_dialog_mode host_dialog_get_mode(void);
+enum host_dialog_status host_dialog_show(const struct host_dialog_params *params,
+                                         struct host_dialog_result *res);
+void host_dialog_free_result(struct host_dialog_result *res);
+
 #endif /* _WINE_DLL_CDLG_H */
