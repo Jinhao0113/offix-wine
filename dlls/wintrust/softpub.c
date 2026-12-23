@@ -543,6 +543,8 @@ static DWORD SOFTPUB_LoadFileMessage(CRYPT_PROVIDER_DATA *data)
     if (err)
         goto error;
     err = SOFTPUB_VerifyImageHash(data, data->pWintrustData->pFile->hFile);
+    if (!err && data->fOpenedFile)
+        data->pWintrustData->pFile->hFile = INVALID_HANDLE_VALUE;
 
 error:
     if (err && data->fOpenedFile && data->pWintrustData->pFile)
@@ -1443,6 +1445,13 @@ HRESULT WINAPI SoftpubCleanup(CRYPT_PROVIDER_DATA *data)
 
     if (data->pPDSip)
     {
+        /* The caller's WINTRUST_FILE_INFO may be gone at WTD_STATEACTION_CLOSE.
+         * Keep ownership of our handle in the provider's SIP subject instead. */
+        if (data->fOpenedFile && data->pPDSip->psSipSubjectInfo)
+        {
+            CloseHandle(data->pPDSip->psSipSubjectInfo->hFile);
+            data->fOpenedFile = FALSE;
+        }
         data->psPfns->pfnFree(data->pPDSip->pSip);
         data->psPfns->pfnFree(data->pPDSip->pCATSip);
         data->psPfns->pfnFree(data->pPDSip->psSipSubjectInfo);
@@ -1458,15 +1467,6 @@ HRESULT WINAPI SoftpubCleanup(CRYPT_PROVIDER_DATA *data)
         data->psPfns->pfnFree(data->pSigState);
     }
     CryptMsgClose(data->hMsg);
-
-    if (data->fOpenedFile &&
-     data->pWintrustData->dwUnionChoice == WTD_CHOICE_FILE &&
-     data->pWintrustData->pFile)
-    {
-        CloseHandle(data->pWintrustData->pFile->hFile);
-        data->pWintrustData->pFile->hFile = INVALID_HANDLE_VALUE;
-        data->fOpenedFile = FALSE;
-    }
 
     return S_OK;
 }
