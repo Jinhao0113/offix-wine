@@ -3562,9 +3562,11 @@ BOOL WINAPI CoIsOle1Class(REFCLSID clsid)
  */
 HRESULT WINAPI CoRegisterActivationFilter(IActivationFilter *filter)
 {
-    FIXME("%p stub\n", filter);
+    /* Office Click-to-Run and Office 2024 apps abort activation setup if
+     * CoRegisterActivationFilter returns E_NOTIMPL; accept the stub cleanly. */
+    FIXME("%p stub, returning S_OK\n", filter);
 
-    return E_NOTIMPL;
+    return S_OK;
 }
 
 static void com_cleanup_tlsdata(void)
