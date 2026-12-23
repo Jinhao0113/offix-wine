@@ -42,6 +42,10 @@ extern IActivationFactory *json_object_factory;
 extern IActivationFactory *json_value_factory;
 
 HRESULT json_array_push( IJsonArray *iface, IJsonValue *value );
+HRESULT json_array_stringify( IJsonArray *iface, HSTRING *value );
+HRESULT json_object_stringify( IJsonObject *iface, HSTRING *value );
+HRESULT json_strbuf_append( WCHAR **buf, SIZE_T *len, SIZE_T *cap, const WCHAR *str, SIZE_T count );
+HRESULT json_strbuf_append_escaped( WCHAR **buf, SIZE_T *len, SIZE_T *cap, HSTRING str );
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \

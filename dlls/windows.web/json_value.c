@@ -18,6 +18,8 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <math.h>
+#include <stdio.h>
 #include "private.h"
 #include "wine/debug.h"
 
@@ -217,10 +219,102 @@ static HRESULT WINAPI json_value_get_ValueType( IJsonValue *iface, JsonValueType
     return S_OK;
 }
 
+HRESULT json_strbuf_append( WCHAR **buf, SIZE_T *len, SIZE_T *cap, const WCHAR *str, SIZE_T count )
+{
+    SIZE_T needed = *len + count + 1;
+    if (needed > *cap)
+    {
+        SIZE_T new_cap = max( 64, max( needed, *cap * 2 ) );
+        WCHAR *new_buf = realloc( *buf, new_cap * sizeof(WCHAR) );
+        if (!new_buf) return E_OUTOFMEMORY;
+        *buf = new_buf;
+        *cap = new_cap;
+    }
+    if (count) memcpy( *buf + *len, str, count * sizeof(WCHAR) );
+    *len += count;
+    (*buf)[*len] = 0;
+    return S_OK;
+}
+
+HRESULT json_strbuf_append_escaped( WCHAR **buf, SIZE_T *len, SIZE_T *cap, HSTRING str )
+{
+    UINT32 slen = 0, i;
+    const WCHAR *raw = WindowsGetStringRawBuffer( str, &slen );
+    HRESULT hr;
+
+    if (FAILED(hr = json_strbuf_append( buf, len, cap, L"\"", 1 ))) return hr;
+    for (i = 0; i < slen; i++)
+    {
+        WCHAR c = raw[i];
+        if (c == '\"' || c == '\\')
+        {
+            WCHAR esc[2] = { '\\', c };
+            hr = json_strbuf_append( buf, len, cap, esc, 2 );
+        }
+        else if (c == '\b') hr = json_strbuf_append( buf, len, cap, L"\\b", 2 );
+        else if (c == '\f') hr = json_strbuf_append( buf, len, cap, L"\\f", 2 );
+        else if (c == '\n') hr = json_strbuf_append( buf, len, cap, L"\\n", 2 );
+        else if (c == '\r') hr = json_strbuf_append( buf, len, cap, L"\\r", 2 );
+        else if (c == '\t') hr = json_strbuf_append( buf, len, cap, L"\\t", 2 );
+        else if (c < 0x20)
+        {
+            char hex[8];
+            WCHAR wesc[6];
+            int k;
+            snprintf( hex, sizeof(hex), "\\u%04x", (unsigned int)c );
+            for (k = 0; k < 6; k++) wesc[k] = (WCHAR)hex[k];
+            hr = json_strbuf_append( buf, len, cap, wesc, 6 );
+        }
+        else hr = json_strbuf_append( buf, len, cap, &c, 1 );
+        if (FAILED(hr)) return hr;
+    }
+    return json_strbuf_append( buf, len, cap, L"\"", 1 );
+}
+
 static HRESULT WINAPI json_value_Stringify( IJsonValue *iface, HSTRING *value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    return E_NOTIMPL;
+    struct json_value *impl = impl_from_IJsonValue( iface );
+
+    TRACE( "iface %p, value %p\n", iface, value );
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+
+    switch (impl->json_value_type)
+    {
+    case JsonValueType_Null:
+        return WindowsCreateString( L"null", 4, value );
+    case JsonValueType_Boolean:
+        return impl->boolean_value ? WindowsCreateString( L"true", 4, value )
+                                   : WindowsCreateString( L"false", 5, value );
+    case JsonValueType_Number:
+    {
+        char num[64];
+        WCHAR wnum[64];
+        int n, i;
+        if (!isfinite( impl->number_value )) return WindowsCreateString( L"null", 4, value );
+        n = snprintf( num, sizeof(num), "%.17g", impl->number_value );
+        if (n < 0) return E_FAIL;
+        if (n >= (int)sizeof(num)) n = (int)sizeof(num) - 1;
+        for (i = 0; i < n; i++) wnum[i] = (WCHAR)(unsigned char)num[i];
+        return WindowsCreateString( wnum, n, value );
+    }
+    case JsonValueType_String:
+    {
+        WCHAR *buf = NULL;
+        SIZE_T len = 0, cap = 0;
+        HRESULT hr = json_strbuf_append_escaped( &buf, &len, &cap, impl->string_value );
+        if (SUCCEEDED(hr)) hr = WindowsCreateString( buf, len, value );
+        free( buf );
+        return hr;
+    }
+    case JsonValueType_Array:
+        return json_array_stringify( impl->array_value, value );
+    case JsonValueType_Object:
+        return json_object_stringify( impl->object_value, value );
+    default:
+        return E_FAIL;
+    }
 }
 
 static HRESULT WINAPI json_value_GetString( IJsonValue *iface, HSTRING *value )
