@@ -4776,6 +4776,24 @@ static GpStatus METAFILE_AddImageAttributesObject(GpMetafile *metafile, const Gp
     return Ok;
 }
 
+static BOOL image_attributes_has_color_adjust(const GpImageAttributes *attrs)
+{
+    int i;
+
+    if (!attrs)
+        return FALSE;
+
+    for (i = 0; i < ColorAdjustTypeCount; i++)
+    {
+        if (attrs->colorkeys[i].enabled ||
+            attrs->colormatrices[i].enabled ||
+            attrs->colorremaptables[i].enabled ||
+            attrs->gamma_enabled[i])
+            return TRUE;
+    }
+    return FALSE;
+}
+
 GpStatus METAFILE_DrawImagePointsRect(GpMetafile *metafile, GpImage *image,
      GDIPCONST GpPointF *points, INT count, REAL srcx, REAL srcy, REAL srcwidth,
      REAL srcheight, GpUnit srcUnit, GDIPCONST GpImageAttributes* imageAttributes,
@@ -4783,6 +4801,8 @@ GpStatus METAFILE_DrawImagePointsRect(GpMetafile *metafile, GpImage *image,
 {
     EmfPlusDrawImagePoints *draw_image_record;
     DWORD image_id, attributes_id;
+    BOOL rasterized_src = FALSE;
+    INT raster_w = 0, raster_h = 0;
     GpStatus stat;
 
     if (count != 3) return InvalidParameter;
@@ -4795,7 +4815,8 @@ GpStatus METAFILE_DrawImagePointsRect(GpMetafile *metafile, GpImage *image,
     else
         FIXME("semi-stub\n");
 
-    if (!imageAttributes)
+    if (!imageAttributes ||
+        (image->type == ImageTypeMetafile && !image_attributes_has_color_adjust(imageAttributes)))
     {
         stat = METAFILE_AddImageObject(metafile, image, &image_id);
     }
@@ -4829,6 +4850,58 @@ GpStatus METAFILE_DrawImagePointsRect(GpMetafile *metafile, GpImage *image,
         stat = METAFILE_AddImageObject(metafile, (GpImage*)bitmap, &image_id);
         GdipDisposeImage((GpImage*)bitmap);
     }
+    else if (image->type == ImageTypeMetafile)
+    {
+        REAL sw = units_to_pixels(srcwidth, srcUnit, image->xres, FALSE);
+        REAL sh = units_to_pixels(srcheight, srcUnit, image->yres, FALSE);
+        GpGraphics *graphics;
+        GpBitmap *bitmap;
+
+        if (sw <= 0.0f || sh <= 0.0f)
+        {
+            stat = GdipGetImageDimension(image, &sw, &sh);
+            if (stat != Ok) return stat;
+        }
+
+        raster_w = (INT)ceilf(fabsf(sw) * 2.0f);
+        raster_h = (INT)ceilf(fabsf(sh) * 2.0f);
+        if (raster_w < 1) raster_w = 1;
+        if (raster_h < 1) raster_h = 1;
+        if (raster_w > 4096) raster_w = 4096;
+        if (raster_h > 4096) raster_h = 4096;
+
+        stat = GdipCreateBitmapFromScan0(raster_w, raster_h,
+                0, PixelFormat32bppARGB, NULL, &bitmap);
+        if (stat != Ok) return stat;
+
+        stat = GdipGetImageGraphicsContext((GpImage*)bitmap, &graphics);
+        if (stat != Ok)
+        {
+            GdipDisposeImage((GpImage*)bitmap);
+            return stat;
+        }
+
+        stat = GdipDrawImageRectRect(graphics, image, 0.0f, 0.0f,
+                (REAL)raster_w, (REAL)raster_h, srcx, srcy, srcwidth, srcheight,
+                srcUnit, NULL, NULL, NULL);
+        GdipDeleteGraphics(graphics);
+        if (stat != Ok)
+        {
+            GdipDisposeImage((GpImage*)bitmap);
+            return stat;
+        }
+
+        if (bitmap->bits)
+        {
+            apply_image_attributes(imageAttributes, bitmap->bits,
+                    raster_w, raster_h, bitmap->stride,
+                    ColorAdjustTypeDefault, bitmap->format);
+        }
+
+        stat = METAFILE_AddImageObject(metafile, (GpImage*)bitmap, &image_id);
+        GdipDisposeImage((GpImage*)bitmap);
+        rasterized_src = TRUE;
+    }
     else
     {
         FIXME("imageAttributes not supported (image type %d)\n", image->type);
@@ -4846,10 +4919,20 @@ GpStatus METAFILE_DrawImagePointsRect(GpMetafile *metafile, GpImage *image,
     draw_image_record->Header.Flags = image_id;
     draw_image_record->ImageAttributesID = attributes_id;
     draw_image_record->SrcUnit = UnitPixel;
-    draw_image_record->SrcRect.X = units_to_pixels(srcx, srcUnit, metafile->image.xres, metafile->printer_display);
-    draw_image_record->SrcRect.Y = units_to_pixels(srcy, srcUnit, metafile->image.yres, metafile->printer_display);
-    draw_image_record->SrcRect.Width = units_to_pixels(srcwidth, srcUnit, metafile->image.xres, metafile->printer_display);
-    draw_image_record->SrcRect.Height = units_to_pixels(srcheight, srcUnit, metafile->image.yres, metafile->printer_display);
+    if (rasterized_src)
+    {
+        draw_image_record->SrcRect.X = 0.0f;
+        draw_image_record->SrcRect.Y = 0.0f;
+        draw_image_record->SrcRect.Width = (REAL)raster_w;
+        draw_image_record->SrcRect.Height = (REAL)raster_h;
+    }
+    else
+    {
+        draw_image_record->SrcRect.X = units_to_pixels(srcx, srcUnit, metafile->image.xres, metafile->printer_display);
+        draw_image_record->SrcRect.Y = units_to_pixels(srcy, srcUnit, metafile->image.yres, metafile->printer_display);
+        draw_image_record->SrcRect.Width = units_to_pixels(srcwidth, srcUnit, metafile->image.xres, metafile->printer_display);
+        draw_image_record->SrcRect.Height = units_to_pixels(srcheight, srcUnit, metafile->image.yres, metafile->printer_display);
+    }
     draw_image_record->count = 3;
     memcpy(draw_image_record->PointData.pointsF, points, 3 * sizeof(*points));
     METAFILE_WriteRecords(metafile);

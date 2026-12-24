@@ -571,6 +571,9 @@ static void EMF_Update_MF_Xform(HDC hdc, const enum_emh_data *info)
     XFORM mapping_mode_trans, final_trans;
     double scaleX, scaleY;
 
+    if (!info->state.wndExtX || !info->state.wndExtY)
+        return;
+
     scaleX = (double)info->state.vportExtX / (double)info->state.wndExtX;
     scaleY = (double)info->state.vportExtY / (double)info->state.wndExtY;
     mapping_mode_trans.eM11 = scaleX;

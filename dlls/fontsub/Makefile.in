@@ -1,6 +1,8 @@
-MODULE = fontsub.dll
+MODULE    = fontsub.dll
+UNIXLIB   = fontsub.so
 
 EXTRADLLFLAGS = -Wb,--prefer-native
 
 SOURCES = \
-	main.c
+	main.c \
+	unixlib.c

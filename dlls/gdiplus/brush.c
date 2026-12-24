@@ -18,6 +18,7 @@
  */
 
 #include <stdarg.h>
+#include <math.h>
 
 #include "windef.h"
 #include "winbase.h"
@@ -860,14 +861,55 @@ GpStatus WINGDIPAPI GdipCreateTextureIA(GpImage *image,
 
     *texture = NULL;
 
-    if(image->type != ImageTypeBitmap){
+    if (image->type == ImageTypeBitmap)
+    {
+        status = GdipCloneBitmapArea(x, y, width, height, PixelFormatDontCare, (GpBitmap*)image, (GpBitmap**)&new_image);
+        if (status != Ok)
+            return status;
+    }
+    else if (image->type == ImageTypeMetafile)
+    {
+        INT bw, bh;
+        GpBitmap *bitmap = NULL;
+        GpGraphics *graphics = NULL;
+
+        if (width <= 0.0f || height <= 0.0f)
+            return InvalidParameter;
+
+        bw = (INT)ceilf(width);
+        bh = (INT)ceilf(height);
+        if (bw <= 0 || bh <= 0)
+            return InvalidParameter;
+        if (bw > 4096) bw = 4096;
+        if (bh > 4096) bh = 4096;
+
+        status = GdipCreateBitmapFromScan0(bw, bh, 0, PixelFormat32bppARGB, NULL, &bitmap);
+        if (status != Ok)
+            return status;
+
+        status = GdipGetImageGraphicsContext((GpImage*)bitmap, &graphics);
+        if (status != Ok)
+        {
+            GdipDisposeImage((GpImage*)bitmap);
+            return status;
+        }
+
+        status = GdipDrawImageRectRect(graphics, image, 0.0f, 0.0f, (REAL)bw, (REAL)bh,
+                x, y, width, height, UnitPixel, NULL, NULL, NULL);
+        GdipDeleteGraphics(graphics);
+        if (status != Ok)
+        {
+            GdipDisposeImage((GpImage*)bitmap);
+            return status;
+        }
+
+        new_image = (GpImage*)bitmap;
+    }
+    else
+    {
         FIXME("not implemented for image type %d\n", image->type);
         return NotImplemented;
     }
-
-    status = GdipCloneBitmapArea(x, y, width, height, PixelFormatDontCare, (GpBitmap*)image, (GpBitmap**)&new_image);
-    if (status != Ok)
-        return status;
 
     *texture = calloc(1, sizeof(GpTexture));
     if (!*texture){
