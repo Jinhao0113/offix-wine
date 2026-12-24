@@ -227,6 +227,9 @@ static void invalidate_handle(object_header_t *info)
         return;
     info->valid_handle = FALSE;
 
+    if (info->vtbl->CancelIO)
+        info->vtbl->CancelIO(info);
+
     /* Free all children as native does */
     LIST_FOR_EACH_ENTRY_SAFE( child, next, &info->children, object_header_t, entry )
     {

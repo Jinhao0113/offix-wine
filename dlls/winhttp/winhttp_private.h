@@ -228,6 +228,9 @@ struct request
     char  *reply;
     WCHAR *raw_headers;
     struct netconn *netconn;
+    SRWLOCK netconn_lock;
+    BOOL closing;
+    BOOL upgraded;
     DWORD security_flags;
     BOOL check_revocation;
     const CERT_CONTEXT *server_cert;
@@ -426,6 +429,7 @@ BOOL free_handle( HINTERNET );
 
 void send_callback( struct object_header *, DWORD, LPVOID, DWORD );
 void close_connection( struct request * );
+void request_handle_closing( struct object_header * );
 void init_queue( struct queue * );
 BOOL cancel_queue( struct queue * );
 void stop_queue( struct queue * );

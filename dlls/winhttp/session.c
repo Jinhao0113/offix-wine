@@ -1459,7 +1459,7 @@ static BOOL request_set_option( struct object_header *hdr, DWORD option, void *b
 
 static const struct object_vtbl request_vtbl =
 {
-    NULL,
+    request_handle_closing,
     request_destroy,
     request_query_option,
     request_set_option
@@ -1542,6 +1542,7 @@ HINTERNET WINAPI WinHttpOpenRequest( HINTERNET hconnect, const WCHAR *verb, cons
     request->hdr.decompression = connect->hdr.decompression;
     request->hdr.logon_policy = connect->hdr.logon_policy;
     init_queue( &request->queue );
+    InitializeSRWLock( &request->netconn_lock );
 
     addref_object( &connect->hdr );
     request->connect = connect;

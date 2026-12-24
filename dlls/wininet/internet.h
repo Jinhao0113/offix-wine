@@ -236,6 +236,7 @@ typedef struct {
     DWORD (*QueryDataAvailable)(object_header_t*,DWORD*,DWORD,DWORD_PTR);
     DWORD (*FindNextFileW)(object_header_t*,void*);
     DWORD (*LockRequestFile)(object_header_t*,req_file_t**);
+    void (*CancelIO)(object_header_t*);
 } object_vtbl_t;
 
 #define INTERNET_HANDLE_IN_USE 1
@@ -322,6 +323,8 @@ typedef struct
     LPWSTR path;
     LPWSTR verb;
     netconn_t *netconn;
+    SRWLOCK netconn_lock;
+    BOOL closing;
     DWORD security_flags;
     LPWSTR version;
     DWORD status_code;

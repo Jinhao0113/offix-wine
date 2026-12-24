@@ -339,8 +339,12 @@ BOOL is_valid_netconn(netconn_t *netconn)
 
 void close_netconn(netconn_t *netconn)
 {
-    closesocket(netconn->socket);
-    netconn->socket = -1;
+    int socket = InterlockedExchange((LONG *)&netconn->socket, -1);
+    if (socket != -1)
+    {
+        shutdown(socket, SD_BOTH);
+        closesocket(socket);
+    }
 }
 
 void free_netconn(netconn_t *netconn)
@@ -390,6 +394,11 @@ int sock_send(int fd, const void *msg, size_t len, int flags)
 int sock_recv(int fd, void *msg, size_t len, int flags)
 {
     int ret;
+    if (fd == -1)
+    {
+        WSASetLastError(WSAENOTSOCK);
+        return -1;
+    }
     do
     {
         ret = recv(fd, msg, len, flags);

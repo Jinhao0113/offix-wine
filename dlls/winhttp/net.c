@@ -73,6 +73,11 @@ BOOL netconn_wait_overlapped_result( struct netconn *conn, WSAOVERLAPPED *ovr, D
 static int sock_recv(int fd, void *msg, size_t len, int flags)
 {
     int ret;
+    if (fd == -1)
+    {
+        WSASetLastError( WSAENOTSOCK );
+        return -1;
+    }
     do
     {
         if ((ret = recv(fd, msg, len, flags)) == -1) WARN( "recv error %d\n", WSAGetLastError() );
@@ -290,6 +295,7 @@ void netconn_addref( struct netconn *conn )
 
 void netconn_release( struct netconn *conn )
 {
+    int socket;
     if (InterlockedDecrement( &conn->refs )) return;
     TRACE( "Closing connection %p.\n", conn );
     if (conn->secure)
@@ -301,8 +307,9 @@ void netconn_release( struct netconn *conn )
         CertFreeCertificateChain(conn->chain);
         DeleteSecurityContext(&conn->ssl_ctx);
     }
-    if (conn->socket != -1)
-        closesocket( conn->socket );
+    socket = InterlockedExchange( (LONG *)&conn->socket, -1 );
+    if (socket != -1)
+        closesocket( socket );
     release_host( conn->host );
     if (conn->port)
         CloseHandle( conn->port );
@@ -670,9 +677,13 @@ DWORD netconn_recv( struct netconn *conn, void *buf, size_t len, int flags, int 
 
 void netconn_cancel_io( struct netconn *conn )
 {
-    SOCKET socket = InterlockedExchange( (LONG *)&conn->socket, -1 );
+    int socket = InterlockedExchange( (LONG *)&conn->socket, -1 );
 
-    closesocket( socket );
+    if (socket != -1)
+    {
+        shutdown( socket, SD_BOTH );
+        closesocket( socket );
+    }
 }
 
 DWORD netconn_set_timeout( struct netconn *netconn, BOOL send, int value )

@@ -163,8 +163,11 @@ HINTERNET WINAPI WinHttpWebSocketCompleteUpgrade( HINTERNET hrequest, DWORD_PTR 
     InitializeSRWLock( &socket->send_lock );
     init_queue( &socket->send_q );
     init_queue( &socket->recv_q );
+    AcquireSRWLockExclusive( &request->netconn_lock );
+    request->upgraded = TRUE;
     netconn_addref( request->netconn );
     socket->netconn = request->netconn;
+    ReleaseSRWLockExclusive( &request->netconn_lock );
 
     netconn_set_timeout( socket->netconn, FALSE, socket->keepalive_interval );
 

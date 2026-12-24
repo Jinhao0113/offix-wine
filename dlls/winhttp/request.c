@@ -1994,6 +1994,56 @@ static DWORD ensure_cred_handle( struct request *request )
     return ERROR_SUCCESS;
 }
 
+static int get_receive_response_timeout( const struct request *request )
+{
+    return request->receive_response_timeout == (int)~0u ? request->receive_timeout : request->receive_response_timeout;
+}
+
+static BOOL request_set_netconn( struct request *request, struct netconn *netconn )
+{
+    BOOL ret = TRUE;
+    AcquireSRWLockExclusive( &request->netconn_lock );
+    if (request->closing)
+        ret = FALSE;
+    else
+        request->netconn = netconn;
+    ReleaseSRWLockExclusive( &request->netconn_lock );
+    return ret;
+}
+
+static struct netconn *request_detach_netconn( struct request *request )
+{
+    struct netconn *netconn;
+    AcquireSRWLockExclusive( &request->netconn_lock );
+    netconn = request->netconn;
+    request->netconn = NULL;
+    ReleaseSRWLockExclusive( &request->netconn_lock );
+    return netconn;
+}
+
+void request_handle_closing( struct object_header *hdr )
+{
+    struct request *request = (struct request *)hdr;
+    struct netconn *netconn = NULL;
+
+    TRACE( "%p\n", request );
+
+    AcquireSRWLockExclusive( &request->netconn_lock );
+    request->closing = TRUE;
+    if (!request->upgraded && request->netconn)
+    {
+        netconn = request->netconn;
+        netconn_addref( netconn );
+    }
+    ReleaseSRWLockExclusive( &request->netconn_lock );
+
+    if (netconn)
+    {
+        netconn_cancel_io( netconn );
+        netconn_release( netconn );
+    }
+}
+
 static DWORD open_connection( struct request *request )
 {
     BOOL is_secure = request->hdr.flags & WINHTTP_FLAG_SECURE;
@@ -2004,6 +2054,7 @@ static DWORD open_connection( struct request *request )
     INTERNET_PORT port;
     DWORD ret, len;
 
+    if (request->closing) return ERROR_WINHTTP_OPERATION_CANCELLED;
     if (request->netconn) goto done;
 
     connect = request->connect;
@@ -2109,9 +2160,14 @@ static DWORD open_connection( struct request *request )
             return ret;
         }
         netconn_set_timeout( netconn, TRUE, request->send_timeout );
-        netconn_set_timeout( netconn, FALSE, request->receive_response_timeout );
+        netconn_set_timeout( netconn, FALSE, get_receive_response_timeout( request ) );
 
-        request->netconn = netconn;
+        if (!request_set_netconn( request, netconn ))
+        {
+            free( addressW );
+            netconn_release( netconn );
+            return ERROR_WINHTTP_OPERATION_CANCELLED;
+        }
 
         if (is_secure)
         {
@@ -2119,10 +2175,9 @@ static DWORD open_connection( struct request *request )
             {
                 if ((ret = secure_proxy_connect( request )))
                 {
-                    request->netconn = NULL;
+                    close_connection( request );
                     free( addressW );
-                    netconn_release( netconn );
-                    return ret;
+                    return request->closing ? ERROR_WINHTTP_OPERATION_CANCELLED : ret;
                 }
             }
 
@@ -2133,10 +2188,9 @@ static DWORD open_connection( struct request *request )
                 (ret = netconn_secure_connect( netconn, connect->hostname, request->security_flags,
                                                &request->cred_handle, request->check_revocation )))
             {
-                request->netconn = NULL;
+                close_connection( request );
                 free( addressW );
-                netconn_release( netconn );
-                return ret;
+                return request->closing ? ERROR_WINHTTP_OPERATION_CANCELLED : ret;
             }
         }
 
@@ -2147,14 +2201,19 @@ static DWORD open_connection( struct request *request )
         TRACE("using connection %p\n", netconn);
 
         netconn_set_timeout( netconn, TRUE, request->send_timeout );
-        netconn_set_timeout( netconn, FALSE, request->receive_response_timeout );
-        request->netconn = netconn;
+        netconn_set_timeout( netconn, FALSE, get_receive_response_timeout( request ) );
+        if (!request_set_netconn( request, netconn ))
+        {
+            free( addressW );
+            netconn_release( netconn );
+            return ERROR_WINHTTP_OPERATION_CANCELLED;
+        }
     }
 
     if (netconn->secure && !(request->server_cert = netconn_get_certificate( netconn )))
     {
         free( addressW );
-        netconn_release( netconn );
+        close_connection( request );
         return ERROR_WINHTTP_SECURE_FAILURE;
     }
 
@@ -2166,10 +2225,8 @@ done:
 
 void close_connection( struct request *request )
 {
-    if (!request->netconn) return;
-
-    netconn_release( request->netconn );
-    request->netconn = NULL;
+    struct netconn *netconn = request_detach_netconn( request );
+    if (netconn) netconn_release( netconn );
 }
 
 static DWORD add_host_header( struct request *request, DWORD modifier )
@@ -2212,10 +2269,18 @@ static void finished_reading( struct request *request )
     BOOL close = FALSE, close_request_headers = FALSE;
     WCHAR connection[20];
     DWORD size = sizeof(connection), size2 = size;
+    struct netconn *netconn;
+    BOOL closing;
 
-    if (!request->netconn) return;
+    AcquireSRWLockExclusive( &request->netconn_lock );
+    netconn = request->netconn;
+    request->netconn = NULL;
+    closing = request->closing;
+    ReleaseSRWLockExclusive( &request->netconn_lock );
 
-    if (request->netconn->socket == -1) close = TRUE;
+    if (!netconn) return;
+
+    if (closing || netconn->socket == -1) close = TRUE;
     else if (request->hdr.disable_flags & WINHTTP_DISABLE_KEEP_ALIVE) close = TRUE;
     else if (!query_headers( request, WINHTTP_QUERY_CONNECTION, NULL, connection, &size, NULL ) ||
              !query_headers( request, WINHTTP_QUERY_PROXY_CONNECTION, NULL, connection, &size2, NULL ))
@@ -2234,11 +2299,10 @@ static void finished_reading( struct request *request )
     if (close || close_request_headers)
     {
         if (close_request_headers) send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_CLOSING_CONNECTION, 0, 0 );
-        netconn_release( request->netconn );
+        netconn_release( netconn );
         if (close_request_headers) send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_CONNECTION_CLOSED, 0, 0 );
     }
-    else cache_connection( request->netconn );
-    request->netconn = NULL;
+    else cache_connection( netconn );
 }
 
 enum escape_flags
@@ -3530,8 +3594,7 @@ static DWORD handle_redirect( struct request *request, DWORD status )
                 goto end;
             }
 
-            netconn_release( request->netconn );
-            request->netconn = NULL;
+            close_connection( request );
             request->content_length = request->content_read = 0;
             reset_data_stream( request );
         }
@@ -3624,6 +3687,12 @@ static DWORD receive_response( struct request *request )
 
     TRACE( "request state %d\n", request->state );
 
+    if (request->closing)
+    {
+        ret = ERROR_WINHTTP_OPERATION_CANCELLED;
+        goto done;
+    }
+
     switch (request->state)
     {
     case REQUEST_STATE_RECURSIVE_REQUEST:
@@ -3652,8 +3721,9 @@ static DWORD receive_response( struct request *request )
     request->state = REQUEST_STATE_RECEIVING_RESPONSE;
     send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_RECEIVING_RESPONSE, NULL, 0 );
 
-    netconn_set_timeout( request->netconn, FALSE, request->receive_response_timeout );
+    netconn_set_timeout( request->netconn, FALSE, get_receive_response_timeout( request ) );
     ret = read_reply( request );
+    if (request->closing) ret = ERROR_WINHTTP_OPERATION_CANCELLED;
 
     request->state = REQUEST_STATE_RESPONSE_RECEIVED;
     send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED, &request->reply_len, sizeof(request->reply_len) );

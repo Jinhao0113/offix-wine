@@ -1864,19 +1864,27 @@ static void HTTPREQ_Destroy(object_header_t *hdr)
 
 static void http_release_netconn(http_request_t *req, BOOL reuse)
 {
+    netconn_t *pool_netconn = NULL;
+
     TRACE("%p %p %x\n",req, req->netconn, reuse);
 
-    if(!is_valid_netconn(req->netconn))
-        return;
+    AcquireSRWLockExclusive(&req->netconn_lock);
+    if (req->closing)
+        reuse = FALSE;
+    if (reuse && is_valid_netconn(req->netconn) && req->netconn->keep_alive)
+    {
+        pool_netconn = req->netconn;
+        req->netconn = NULL;
+    }
+    ReleaseSRWLockExclusive(&req->netconn_lock);
 
-    if(reuse && req->netconn->keep_alive) {
+    if (pool_netconn) {
         BOOL run_collector;
 
         EnterCriticalSection(&connection_pool_cs);
 
-        list_add_head(&req->netconn->server->conn_pool, &req->netconn->pool_entry);
-        req->netconn->keep_until = GetTickCount64() + COLLECT_TIME;
-        req->netconn = NULL;
+        list_add_head(&pool_netconn->server->conn_pool, &pool_netconn->pool_entry);
+        pool_netconn->keep_until = GetTickCount64() + COLLECT_TIME;
 
         run_collector = !collector_running;
         collector_running = TRUE;
@@ -1903,6 +1911,9 @@ static void http_release_netconn(http_request_t *req, BOOL reuse)
         }
         return;
     }
+
+    if(!is_valid_netconn(req->netconn))
+        return;
 
     INTERNET_SendCallback(&req->hdr, req->hdr.dwContext,
                           INTERNET_STATUS_CLOSING_CONNECTION, 0, 0);
@@ -1959,6 +1970,26 @@ static void HTTPREQ_CloseConnection(object_header_t *hdr)
     http_request_t *req = (http_request_t*)hdr;
 
     http_release_netconn(req, drain_content(req, FALSE) == ERROR_SUCCESS);
+}
+
+static void HTTPREQ_CancelIO(object_header_t *hdr)
+{
+    http_request_t *req = (http_request_t *)hdr;
+    int socket = -1;
+
+    TRACE("%p\n", req);
+
+    AcquireSRWLockExclusive(&req->netconn_lock);
+    req->closing = TRUE;
+    if (req->netconn)
+        socket = InterlockedExchange((LONG *)&req->netconn->socket, -1);
+    ReleaseSRWLockExclusive(&req->netconn_lock);
+
+    if (socket != -1)
+    {
+        shutdown(socket, SD_BOTH);
+        closesocket(socket);
+    }
 }
 
 static DWORD str_to_buffer(const WCHAR *str, void *buffer, DWORD *size, BOOL unicode)
@@ -3465,7 +3496,8 @@ static const object_vtbl_t HTTPREQVtbl = {
     HTTPREQ_WriteFile,
     HTTPREQ_QueryDataAvailable,
     NULL,
-    HTTPREQ_LockRequestFile
+    HTTPREQ_LockRequestFile,
+    HTTPREQ_CancelIO
 };
 
 /***********************************************************************
@@ -3510,6 +3542,7 @@ static DWORD HTTP_HttpOpenRequestW(http_session_t *session,
 
     InitializeCriticalSectionEx( &request->read_section, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     request->read_section.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": http_request_t.read_section");
+    InitializeSRWLock(&request->netconn_lock);
 
     WININET_AddRef( &session->hdr );
     request->session = session;
@@ -4930,8 +4963,13 @@ static DWORD open_http_connection(http_request_t *request, BOOL *reusing)
     netconn_t *netconn = NULL;
     DWORD res;
 
+    if (request->closing)
+        return ERROR_INTERNET_OPERATION_CANCELLED;
+
     if (request->netconn)
     {
+        netconn_t *old_netconn;
+
         if (NETCON_is_alive(request->netconn) && drain_content(request, TRUE) == ERROR_SUCCESS)
         {
             reset_data_stream(request);
@@ -4940,8 +4978,11 @@ static DWORD open_http_connection(http_request_t *request, BOOL *reusing)
         }
 
         TRACE("freeing netconn\n");
-        free_netconn(request->netconn);
+        AcquireSRWLockExclusive(&request->netconn_lock);
+        old_netconn = request->netconn;
         request->netconn = NULL;
+        ReleaseSRWLockExclusive(&request->netconn_lock);
+        if (old_netconn) free_netconn(old_netconn);
     }
 
     reset_data_stream(request);
@@ -4967,8 +5008,18 @@ static DWORD open_http_connection(http_request_t *request, BOOL *reusing)
     LeaveCriticalSection(&connection_pool_cs);
 
     if(netconn) {
+        BOOL closing;
+
         TRACE("<-- reusing %p netconn\n", netconn);
-        request->netconn = netconn;
+        AcquireSRWLockExclusive(&request->netconn_lock);
+        closing = request->closing;
+        if (!closing)
+            request->netconn = netconn;
+        ReleaseSRWLockExclusive(&request->netconn_lock);
+        if (closing) {
+            free_netconn(netconn);
+            return ERROR_INTERNET_OPERATION_CANCELLED;
+        }
         *reusing = TRUE;
         return ERROR_SUCCESS;
     }
@@ -4985,7 +5036,18 @@ static DWORD open_http_connection(http_request_t *request, BOOL *reusing)
         return res;
     }
 
-    request->netconn = netconn;
+    {
+        BOOL closing;
+        AcquireSRWLockExclusive(&request->netconn_lock);
+        closing = request->closing;
+        if (!closing)
+            request->netconn = netconn;
+        ReleaseSRWLockExclusive(&request->netconn_lock);
+        if (closing) {
+            free_netconn(netconn);
+            return ERROR_INTERNET_OPERATION_CANCELLED;
+        }
+    }
     *reusing = FALSE;
     TRACE("Created connection to %s: %p\n", debugstr_w(request->server->name), netconn);
     return ERROR_SUCCESS;
@@ -5137,7 +5199,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
             if (HTTP_GetResponseHeaders(request, &responseLen))
             {
                 http_release_netconn(request, FALSE);
-                res = ERROR_INTERNET_CONNECTION_ABORTED;
+                res = request->closing ? ERROR_INTERNET_OPERATION_CANCELLED : ERROR_INTERNET_CONNECTION_ABORTED;
                 goto lend;
             }
             /* FIXME: We should know that connection is closed before sending
