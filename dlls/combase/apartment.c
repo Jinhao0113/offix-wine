@@ -1156,6 +1156,24 @@ void leave_apartment(struct tlsdata *data)
     {
         if (data->ole_inits)
             WARN( "Uninitializing apartment while Ole is still initialized\n" );
+        if (!data->apt->multi_threaded)
+        {
+            HWND win;
+            MSG msg;
+
+            EnterCriticalSection(&data->apt->cs);
+            data->apt->shutting_down = TRUE;
+            win = data->apt->win;
+            data->apt->win = NULL;
+            LeaveCriticalSection(&data->apt->cs);
+
+            if (win)
+            {
+                while (PeekMessageW(&msg, win, DM_EXECUTERPC, DM_EXECUTERPC, PM_REMOVE))
+                    rpc_cancel_call((struct dispatch_params *)msg.lParam, RPC_E_DISCONNECTED);
+                DestroyWindow(win);
+            }
+        }
         apartment_release(data->apt);
         if (data->implicit_mta_cookie)
         {

@@ -48,6 +48,7 @@ struct apartment
     HWND win;                /* message window (LOCK) */
     IMessageFilter *filter;  /* message filter (CS cs) */
     BOOL main;               /* is this a main-threaded-apartment? (RO) */
+    BOOL shutting_down;      /* STA is leaving (CS cs) */
 
     /* MTA-only */
     struct list usage_cookies; /* Used for refcount control with CoIncrementMTAUsage()/CoDecrementMTAUsage(). */
@@ -135,6 +136,7 @@ void rpc_unregister_channel_hooks(void);
 
 struct dispatch_params;
 void rpc_execute_call(struct dispatch_params *params);
+void rpc_cancel_call(struct dispatch_params *params, HRESULT hr);
 
 enum class_reg_data_origin
 {

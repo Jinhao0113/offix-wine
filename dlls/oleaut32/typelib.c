@@ -5793,6 +5793,8 @@ static HRESULT WINAPI ITypeInfo_fnGetTypeAttr( ITypeInfo2 *iface,
         /* This is always the size of IDispatch's vtbl */
         (*ppTypeAttr)->cbSizeVft = sizeof(IDispatchVtbl);
         (*ppTypeAttr)->wTypeFlags &= ~TYPEFLAG_FOLEAUTOMATION;
+    } else if ((*ppTypeAttr)->typekind == TKIND_INTERFACE) {
+        (*ppTypeAttr)->cbSizeVft = (*ppTypeAttr)->cbSizeVft * sizeof(void *) / This->pTypeLib->ptr_size;
     }
     return S_OK;
 }
@@ -11151,7 +11153,7 @@ static HRESULT WINAPI ICreateTypeInfo2_fnLayOut(ICreateTypeInfo2 *iface)
                     ITypeInfo_Release(inh);
                     return hres;
                 }
-                This->typeattr.cbSizeVft = attr->cbSizeVft;
+                This->typeattr.cbSizeVft = attr->cbSizeVft * This->pTypeLib->ptr_size / sizeof(void *);
                 ITypeInfo_ReleaseTypeAttr(inh, attr);
 
                 do{

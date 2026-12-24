@@ -107,6 +107,7 @@ struct dispatch_params
     IID                iid; /* ID of interface being called */
     IUnknown          *iface; /* interface being called */
     HANDLE             handle; /* handle that will become signaled when call finishes */
+    struct stub_manager *stub_manager; /* stub manager to release on owning apartment thread */
     BOOL               bypass_rpcrt; /* bypass RPC runtime? */
     RPC_STATUS         status; /* status (out) */
     HRESULT            hr; /* hresult (out) */
@@ -1179,7 +1180,7 @@ static HRESULT WINAPI ClientRpcChannelBuffer_GetBuffer(LPRPCCHANNELBUFFER iface,
     if (!cif)
         return E_OUTOFMEMORY;
 
-    message_state = malloc(sizeof(*message_state));
+    message_state = calloc(1, sizeof(*message_state));
     if (!message_state)
     {
         free(cif);
@@ -1987,6 +1988,42 @@ exit_reset_state:
 
 exit:
     free(message_state);
+    if (params->stub_manager)
+    {
+        if (params->chan)
+        {
+            IRpcChannelBuffer_Release(params->chan);
+            params->chan = NULL;
+        }
+        if (params->stub)
+        {
+            IRpcStubBuffer_Release(params->stub);
+            params->stub = NULL;
+        }
+        stub_manager_int_release(params->stub_manager);
+        params->stub_manager = NULL;
+    }
+    if (params->handle) SetEvent(params->handle);
+}
+
+void rpc_cancel_call(struct dispatch_params *params, HRESULT hr)
+{
+    params->hr = hr;
+    if (params->stub_manager)
+    {
+        if (params->chan)
+        {
+            IRpcChannelBuffer_Release(params->chan);
+            params->chan = NULL;
+        }
+        if (params->stub)
+        {
+            IRpcStubBuffer_Release(params->stub);
+            params->stub = NULL;
+        }
+        stub_manager_int_release(params->stub_manager);
+        params->stub_manager = NULL;
+    }
     if (params->handle) SetEvent(params->handle);
 }
 
@@ -2020,6 +2057,7 @@ static void __RPC_STUB dispatch_rpc(RPC_MESSAGE *msg)
     }
 
     params->msg = (RPCOLEMESSAGE *)msg;
+    params->stub_manager = stub_manager;
     params->status = RPC_S_OK;
     params->hr = S_OK;
     params->handle = NULL;
@@ -2030,14 +2068,28 @@ static void __RPC_STUB dispatch_rpc(RPC_MESSAGE *msg)
      * apartment (i.e. the one that pumps messages to the window) */
     if (!apt->multi_threaded)
     {
+        HWND win;
+        BOOL posted = FALSE;
+
         params->handle = CreateEventW(NULL, FALSE, FALSE, NULL);
 
-        TRACE("Calling apartment thread %#lx...\n", apt->tid);
+        EnterCriticalSection(&apt->cs);
+        win = apt->shutting_down ? NULL : apt->win;
+        if (win)
+        {
+            TRACE("Calling apartment thread %#lx...\n", apt->tid);
+            posted = PostMessageW(win, DM_EXECUTERPC, 0, (LPARAM)params);
+        }
+        LeaveCriticalSection(&apt->cs);
 
-        if (PostMessageW(apartment_getwindow(apt), DM_EXECUTERPC, 0, (LPARAM)params))
+        if (posted)
             WaitForSingleObject(params->handle, INFINITE);
         else
-            ERR("PostMessage failed with error %lu\n", GetLastError());
+        {
+            if (win)
+                ERR("PostMessage failed with error %lu\n", GetLastError());
+            params->hr = RPC_E_DISCONNECTED;
+        }
         CloseHandle(params->handle);
     }
     else
@@ -2064,9 +2116,10 @@ static void __RPC_STUB dispatch_rpc(RPC_MESSAGE *msg)
         IRpcChannelBuffer_Release(params->chan);
     if (params->stub)
         IRpcStubBuffer_Release(params->stub);
+    if (params->stub_manager)
+        stub_manager_int_release(params->stub_manager);
     free(params);
 
-    stub_manager_int_release(stub_manager);
     apartment_release(apt);
 
     /* if IRpcStubBuffer_Invoke fails, we should raise an exception to tell

@@ -1255,7 +1255,11 @@ HRESULT CALLBACK IDispatch_Invoke_Proxy(
         pExcepInfo, puArgErr);
 
   /* [out] args can't be null, use dummy vars if needed */
-  if (!pVarResult) pVarResult = &VarResult;
+  if (!pVarResult)
+  {
+    VariantInit(&VarResult);
+    pVarResult = &VarResult;
+  }
   if (!puArgErr) puArgErr = &uArgErr;
   if (!pExcepInfo) pExcepInfo = &ExcepInfo;
 
@@ -1317,6 +1321,8 @@ HRESULT CALLBACK IDispatch_Invoke_Proxy(
     SysFreeString(pExcepInfo->bstrDescription);
     SysFreeString(pExcepInfo->bstrHelpFile);
   }
+  if (pVarResult == &VarResult)
+    VariantClear(&VarResult);
   return hr;
 }
 
