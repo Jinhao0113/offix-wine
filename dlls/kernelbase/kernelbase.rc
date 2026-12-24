@@ -45,10 +45,10 @@ STRINGTABLE LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
     LGRPID_ARMENIAN "Armenian"
 }
 
-#define WINE_FILEDESCRIPTION_STR "Wine kernelbase DLL"
-#define WINE_FILENAME_STR "kernelbase.dll"
+#define VER_FILEDESCRIPTION_STR "Wine kernelbase DLL"
+#define VER_INTERNALNAME_STR "kernelbase.dll"
 
-/* Match kernel32.dll Windows 10 Version 2009 file version for WebView2. */
-#define WINE_FILEVERSION 10,0,19045,5796
+/* Match kernel32.dll Windows 10 Version 22H2 file version for WebView2. */
+#define VER_FILEVERSION 10,0,19045,5796
 
-#include "wine/wine_common_ver.rc"
+#include "common.ver"
