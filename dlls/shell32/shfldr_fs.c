@@ -221,6 +221,9 @@ static ULONG WINAPI IShellFolder_fnRelease(IShellFolder2 *iface)
  *   find data for the path.
  *  This allows binding of paths that don't exist.
  */
+static const IID IID_IFileSystemBindData2_local =
+    {0x3acf075f, 0x71db, 0x4afa, {0x81, 0xf0, 0x3f, 0xc4, 0xfd, 0xf2, 0xa5, 0xb8}};
+
 LPITEMIDLIST SHELL32_CreatePidlFromBindCtx(IBindCtx *pbc, LPCWSTR path)
 {
     IFileSystemBindData *fsbd = NULL;
@@ -239,6 +242,8 @@ LPITEMIDLIST SHELL32_CreatePidlFromBindCtx(IBindCtx *pbc, LPCWSTR path)
         return NULL;
 
     r = IUnknown_QueryInterface( unk, &IID_IFileSystemBindData, (void**)&fsbd );
+    if (FAILED(r))
+        r = IUnknown_QueryInterface( unk, &IID_IFileSystemBindData2_local, (void**)&fsbd );
     if (SUCCEEDED(r))
     {
         WIN32_FIND_DATAW wfd;
@@ -315,7 +320,8 @@ IShellFolder_fnParseDisplayName (IShellFolder2 * iface,
         /* see if the caller bound File System Bind Data */
         if (SUCCEEDED( IBindCtx_GetObjectParam( pbc, (WCHAR *)L"File System Bind Data", &unk )))
         {
-            IUnknown_QueryInterface( unk, &IID_IFileSystemBindData, (void**)&fsbd );
+            if (FAILED( IUnknown_QueryInterface( unk, &IID_IFileSystemBindData, (void**)&fsbd )))
+                IUnknown_QueryInterface( unk, &IID_IFileSystemBindData2_local, (void**)&fsbd );
             IUnknown_Release( unk );
         }
     }

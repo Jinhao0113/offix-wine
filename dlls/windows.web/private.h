@@ -40,6 +40,10 @@
 extern IActivationFactory *json_array_factory;
 extern IActivationFactory *json_object_factory;
 extern IActivationFactory *json_value_factory;
+extern IActivationFactory *http_base_protocol_filter_factory;
+extern IActivationFactory *http_client_factory;
+extern IActivationFactory *http_method_factory;
+extern IActivationFactory *http_request_message_factory;
 
 HRESULT json_array_push( IJsonArray *iface, IJsonValue *value );
 HRESULT json_array_stringify( IJsonArray *iface, HSTRING *value );

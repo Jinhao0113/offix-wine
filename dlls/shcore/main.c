@@ -851,6 +851,13 @@ static HRESULT WINAPI shstream_Clone(IStream *iface, IStream **dest)
     return E_NOTIMPL;
 }
 
+static HRESULT WINAPI memstream_Commit(IStream *iface, DWORD flags)
+{
+    TRACE("%p, %#lx.\n", iface, flags);
+
+    return S_OK;
+}
+
 static const IStreamVtbl memstreamvtbl =
 {
     shstream_QueryInterface,
@@ -861,7 +868,7 @@ static const IStreamVtbl memstreamvtbl =
     memstream_Seek,
     memstream_SetSize,
     shstream_CopyTo,
-    shstream_Commit,
+    memstream_Commit,
     shstream_Revert,
     shstream_LockRegion,
     shstream_UnlockRegion,

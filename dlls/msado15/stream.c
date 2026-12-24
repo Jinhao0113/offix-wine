@@ -19,6 +19,7 @@
 #include <stdarg.h>
 #include "windef.h"
 #include "winbase.h"
+#include "winnls.h"
 #define COBJMACROS
 #include "objbase.h"
 #include "msdasc.h"
@@ -176,18 +177,72 @@ static HRESULT WINAPI stream_get_Position( _Stream *iface, ADO_LONGPTR *pos )
     return S_OK;
 }
 
-static HRESULT resize_buffer( struct stream *stream, LONG size )
+static UINT get_stream_codepage( const WCHAR *charset, BOOL *is_utf16 )
+{
+    *is_utf16 = FALSE;
+    if (!charset || !*charset || !wcsicmp( charset, L"Unicode" ) ||
+        !wcsicmp( charset, L"utf-16" ) || !wcsicmp( charset, L"utf-16le" ))
+    {
+        *is_utf16 = TRUE;
+        return 1200;
+    }
+    if (!wcsicmp( charset, L"utf-8" ) || !wcsicmp( charset, L"utf8" ))
+        return CP_UTF8;
+    if (!wcsicmp( charset, L"gb2312" ) || !wcsicmp( charset, L"gbk" ) ||
+        !wcsicmp( charset, L"gb18030" ) || !wcsicmp( charset, L"cp936" ) ||
+        !wcsicmp( charset, L"936" ))
+        return 936;
+    if (!wcsicmp( charset, L"big5" ) || !wcsicmp( charset, L"cp950" ))
+        return 950;
+    if (!wcsicmp( charset, L"shift_jis" ) || !wcsicmp( charset, L"shift-jis" ) ||
+        !wcsicmp( charset, L"cp932" ))
+        return 932;
+    if (!wcsicmp( charset, L"ascii" ) || !wcsicmp( charset, L"us-ascii" ))
+        return 20127;
+    if (!wcsicmp( charset, L"iso-8859-1" ) || !wcsicmp( charset, L"latin1" ))
+        return 28591;
+    if (!wcsicmp( charset, L"windows-1252" ) || !wcsicmp( charset, L"cp1252" ))
+        return 1252;
+    FIXME( "unknown charset %s, falling back to CP_ACP\n", debugstr_w(charset) );
+    return CP_ACP;
+}
+
+static HRESULT ensure_capacity( struct stream *stream, LONG size )
 {
     if (stream->allocated < size)
     {
         BYTE *tmp;
-        LONG new_size = max( size, stream->allocated * 2 );
+        LONG new_size = max( size, stream->allocated ? stream->allocated * 2 : 256 );
         if (!(tmp = realloc( stream->buf, new_size ))) return E_OUTOFMEMORY;
         memset( tmp + stream->allocated, 0, new_size - stream->allocated );
         stream->buf = tmp;
         stream->allocated = new_size;
     }
+    return S_OK;
+}
+
+static HRESULT resize_buffer( struct stream *stream, LONG size )
+{
+    HRESULT hr = ensure_capacity( stream, size );
+    if (FAILED(hr)) return hr;
     stream->size = size;
+    return S_OK;
+}
+
+static HRESULT append_bytes( struct stream *stream, const BYTE *src, LONG len )
+{
+    LONG end = stream->pos + len;
+    HRESULT hr;
+
+    if (len < 0 || end < stream->pos) return E_OUTOFMEMORY;
+    if (end > stream->size)
+    {
+        if ((hr = ensure_capacity( stream, end )) != S_OK) return hr;
+        stream->size = end;
+    }
+    if (len > 0)
+        memcpy( stream->buf + stream->pos, src, len );
+    stream->pos = end;
     return S_OK;
 }
 
@@ -371,10 +426,82 @@ static HRESULT WINAPI stream_Close( _Stream *iface )
     return S_OK;
 }
 
+static LONG find_line_end_utf16( const WCHAR *buf, LONG count, LineSeparatorEnum sep, LONG *sep_chars )
+{
+    LONG i;
+    for (i = 0; i < count; i++)
+    {
+        if (sep == adCRLF && buf[i] == '\r' && i + 1 < count && buf[i + 1] == '\n')
+        {
+            *sep_chars = 2;
+            return i;
+        }
+        if (sep == adCR && buf[i] == '\r')
+        {
+            *sep_chars = 1;
+            return i;
+        }
+        if (sep == adLF && buf[i] == '\n')
+        {
+            *sep_chars = 1;
+            return i;
+        }
+    }
+    *sep_chars = 0;
+    return count;
+}
+
+static LONG find_line_end_bytes( const BYTE *buf, LONG count, LineSeparatorEnum sep, LONG *sep_bytes )
+{
+    LONG i;
+    for (i = 0; i < count; i++)
+    {
+        if (sep == adCRLF && buf[i] == '\r' && i + 1 < count && buf[i + 1] == '\n')
+        {
+            *sep_bytes = 2;
+            return i;
+        }
+        if (sep == adCR && buf[i] == '\r')
+        {
+            *sep_bytes = 1;
+            return i;
+        }
+        if (sep == adLF && buf[i] == '\n')
+        {
+            *sep_bytes = 1;
+            return i;
+        }
+    }
+    *sep_bytes = 0;
+    return count;
+}
+
 static HRESULT WINAPI stream_SkipLine( _Stream *iface )
 {
-    FIXME( "%p\n", iface );
-    return E_NOTIMPL;
+    struct stream *stream = impl_from_Stream( iface );
+    BOOL is_utf16;
+    LONG sep_len = 0, avail, idx;
+
+    TRACE( "%p\n", iface );
+    if (stream->state == adStateClosed) return MAKE_ADO_HRESULT( adErrObjectClosed );
+    if (stream->type != adTypeText) return MAKE_ADO_HRESULT( adErrIllegalOperation );
+
+    get_stream_codepage( stream->charset, &is_utf16 );
+    avail = stream->size - stream->pos;
+    if (avail <= 0) return S_OK;
+
+    if (is_utf16)
+    {
+        LONG wcount = avail / (LONG)sizeof(WCHAR);
+        idx = find_line_end_utf16( (const WCHAR *)(stream->buf + stream->pos), wcount, stream->sep, &sep_len );
+        stream->pos += (idx + sep_len) * (LONG)sizeof(WCHAR);
+    }
+    else
+    {
+        idx = find_line_end_bytes( stream->buf + stream->pos, avail, stream->sep, &sep_len );
+        stream->pos += idx + sep_len;
+    }
+    return S_OK;
 }
 
 static HRESULT WINAPI stream_Write( _Stream *iface, VARIANT buf )
@@ -411,86 +538,293 @@ static HRESULT WINAPI stream_SetEOS( _Stream *iface )
 
 static HRESULT WINAPI stream_CopyTo( _Stream *iface, _Stream *dst, ADO_LONGPTR size )
 {
-    FIXME( "%p, %p, %Id\n", iface, dst, size );
-    return E_NOTIMPL;
+    struct stream *src_s = impl_from_Stream( iface );
+    struct stream *dst_s;
+    LONG avail, copy_len;
+
+    TRACE( "%p, %p, %Id\n", iface, dst, size );
+    if (!dst) return MAKE_ADO_HRESULT( adErrInvalidArgument );
+    if (src_s->state == adStateClosed) return MAKE_ADO_HRESULT( adErrObjectClosed );
+
+    dst_s = impl_from_Stream( dst );
+    if (dst_s->state == adStateClosed) return MAKE_ADO_HRESULT( adErrObjectClosed );
+
+    avail = src_s->size - src_s->pos;
+    if (avail <= 0 || size == 0) return S_OK;
+    copy_len = (size < 0 || size > avail) ? avail : (LONG)size;
+
+    if (append_bytes( dst_s, src_s->buf + src_s->pos, copy_len ) != S_OK)
+        return E_OUTOFMEMORY;
+    src_s->pos += copy_len;
+    return S_OK;
 }
 
 static HRESULT WINAPI stream_Flush( _Stream *iface )
 {
-    FIXME( "%p\n", iface );
-    return E_NOTIMPL;
+    struct stream *stream = impl_from_Stream( iface );
+    TRACE( "%p\n", iface );
+    if (stream->state == adStateClosed) return MAKE_ADO_HRESULT( adErrObjectClosed );
+    return S_OK;
 }
 
 static HRESULT WINAPI stream_SaveToFile( _Stream *iface, BSTR filename, SaveOptionsEnum options )
 {
-    FIXME( "%p, %s, %u\n", iface, debugstr_w(filename), options );
-    return E_NOTIMPL;
+    struct stream *stream = impl_from_Stream( iface );
+    DWORD disposition, written = 0;
+    HANDLE handle;
+    BOOL ok;
+
+    TRACE( "%p, %s, %u\n", iface, debugstr_w(filename), options );
+    if (stream->state == adStateClosed) return MAKE_ADO_HRESULT( adErrObjectClosed );
+    if (!filename || !*filename) return MAKE_ADO_HRESULT( adErrInvalidArgument );
+
+    if (options == adSaveCreateNotExist)
+        disposition = CREATE_NEW;
+    else if (options == adSaveCreateOverWrite)
+        disposition = CREATE_ALWAYS;
+    else
+        return MAKE_ADO_HRESULT( adErrInvalidArgument );
+
+    handle = CreateFileW( filename, GENERIC_WRITE, 0, NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL );
+    if (handle == INVALID_HANDLE_VALUE)
+        return MAKE_ADO_HRESULT( adErrWriteFile );
+
+    ok = TRUE;
+    if (stream->size > 0)
+        ok = WriteFile( handle, stream->buf, stream->size, &written, NULL ) && (written == (DWORD)stream->size);
+    CloseHandle( handle );
+    if (!ok) return MAKE_ADO_HRESULT( adErrWriteFile );
+    return S_OK;
 }
 
 static HRESULT WINAPI stream_LoadFromFile( _Stream *iface, BSTR filename )
 {
-    FIXME( "%p, %s\n", iface, debugstr_w(filename) );
-    return E_NOTIMPL;
+    struct stream *stream = impl_from_Stream( iface );
+    LARGE_INTEGER file_size;
+    DWORD read = 0;
+    HANDLE handle;
+    HRESULT hr;
+    BOOL ok;
+
+    TRACE( "%p, %s\n", iface, debugstr_w(filename) );
+    if (stream->state == adStateClosed) return MAKE_ADO_HRESULT( adErrObjectClosed );
+    if (!filename || !*filename) return MAKE_ADO_HRESULT( adErrInvalidArgument );
+
+    handle = CreateFileW( filename, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL );
+    if (handle == INVALID_HANDLE_VALUE)
+        return MAKE_ADO_HRESULT( adErrOpeningFile );
+
+    if (!GetFileSizeEx( handle, &file_size ) || file_size.QuadPart < 0 || file_size.QuadPart > LONG_MAX)
+    {
+        CloseHandle( handle );
+        return MAKE_ADO_HRESULT( adErrReadFile );
+    }
+
+    if ((hr = resize_buffer( stream, (LONG)file_size.QuadPart )) != S_OK)
+    {
+        CloseHandle( handle );
+        return hr;
+    }
+
+    ok = TRUE;
+    if (file_size.QuadPart > 0)
+        ok = ReadFile( handle, stream->buf, (DWORD)file_size.QuadPart, &read, NULL ) && (read == (DWORD)file_size.QuadPart);
+    CloseHandle( handle );
+    if (!ok)
+    {
+        stream->size = stream->pos = 0;
+        return MAKE_ADO_HRESULT( adErrReadFile );
+    }
+    stream->pos = 0;
+    return S_OK;
 }
 
 static HRESULT WINAPI stream_ReadText( _Stream *iface, LONG len, BSTR *ret )
 {
     struct stream *stream = impl_from_Stream( iface );
+    BOOL is_utf16;
+    UINT cp;
+    LONG avail, byte_len, sep_len = 0;
     BSTR str;
 
     TRACE( "%p, %ld, %p\n", stream, len, ret );
-    if (len == adReadLine)
-    {
-        FIXME( "adReadLine not supported\n" );
-        return E_NOTIMPL;
-    }
-    if (stream->charset && wcscmp( stream->charset, L"Unicode" ))
-    {
-        FIXME( "charset %s not supported\n", debugstr_w(stream->charset) );
-        return E_NOTIMPL;
-    }
-
+    if (!ret) return E_POINTER;
+    if (stream->state == adStateClosed) return MAKE_ADO_HRESULT( adErrObjectClosed );
     if (stream->type != adTypeText) return MAKE_ADO_HRESULT( adErrIllegalOperation );
     if (len < adReadLine) return MAKE_ADO_HRESULT( adErrInvalidArgument );
 
-    if (len == adReadAll) len = (stream->size - stream->pos) / sizeof(WCHAR);
-    else len = min( len, (stream->size - stream->pos) / sizeof(WCHAR) );
+    cp = get_stream_codepage( stream->charset, &is_utf16 );
+    avail = stream->size - stream->pos;
+    if (avail <= 0)
+    {
+        *ret = SysAllocStringLen( L"", 0 );
+        return *ret ? S_OK : E_OUTOFMEMORY;
+    }
 
-    if (!(str = SysAllocStringLen( NULL, len ))) return E_OUTOFMEMORY;
-    memcpy( str, stream->buf + stream->pos, len * sizeof(WCHAR) );
-    str[len] = 0;
+    /* Skip BOM at start of stream */
+    if (stream->pos == 0)
+    {
+        if (is_utf16 && avail >= 2 && stream->buf[0] == 0xff && stream->buf[1] == 0xfe)
+        {
+            stream->pos += 2;
+            avail -= 2;
+        }
+        else if (cp == CP_UTF8 && avail >= 3 && stream->buf[0] == 0xef &&
+                 stream->buf[1] == 0xbb && stream->buf[2] == 0xbf)
+        {
+            stream->pos += 3;
+            avail -= 3;
+        }
+    }
 
-    stream->pos += len * sizeof(WCHAR);
+    if (avail <= 0)
+    {
+        *ret = SysAllocStringLen( L"", 0 );
+        return *ret ? S_OK : E_OUTOFMEMORY;
+    }
 
+    if (is_utf16)
+    {
+        LONG wavail = avail / (LONG)sizeof(WCHAR);
+        LONG wlen;
+        if (len == adReadAll)
+            wlen = wavail;
+        else if (len == adReadLine)
+            wlen = find_line_end_utf16( (const WCHAR *)(stream->buf + stream->pos), wavail, stream->sep, &sep_len );
+        else
+            wlen = min( len, wavail );
+
+        if (!(str = SysAllocStringLen( NULL, wlen ))) return E_OUTOFMEMORY;
+        if (wlen > 0)
+            memcpy( str, stream->buf + stream->pos, wlen * sizeof(WCHAR) );
+        str[wlen] = 0;
+        stream->pos += (wlen + sep_len) * (LONG)sizeof(WCHAR);
+        *ret = str;
+        return S_OK;
+    }
+
+    if (len == adReadAll)
+    {
+        byte_len = avail;
+    }
+    else if (len == adReadLine)
+    {
+        byte_len = find_line_end_bytes( stream->buf + stream->pos, avail, stream->sep, &sep_len );
+    }
+    else
+    {
+        /* Count up to `len` decoded characters without splitting a multibyte char */
+        LONG pos = 0, chars = 0;
+        const BYTE *p = stream->buf + stream->pos;
+        while (pos < avail && chars < len)
+        {
+            LONG step = 1;
+            if (cp == CP_UTF8)
+            {
+                if ((p[pos] & 0xe0) == 0xc0) step = 2;
+                else if ((p[pos] & 0xf0) == 0xe0) step = 3;
+                else if ((p[pos] & 0xf8) == 0xf0) step = 4;
+            }
+            else if (IsDBCSLeadByteEx( cp, p[pos] ) && pos + 1 < avail)
+            {
+                step = 2;
+            }
+            if (pos + step > avail) break;
+            pos += step;
+            chars++;
+        }
+        byte_len = pos;
+    }
+
+    if (byte_len == 0)
+    {
+        str = SysAllocStringLen( L"", 0 );
+    }
+    else
+    {
+        int wlen = MultiByteToWideChar( cp, 0, (const char *)(stream->buf + stream->pos), byte_len, NULL, 0 );
+        if (wlen <= 0)
+        {
+            str = SysAllocStringLen( L"", 0 );
+        }
+        else
+        {
+            if (!(str = SysAllocStringLen( NULL, wlen ))) return E_OUTOFMEMORY;
+            MultiByteToWideChar( cp, 0, (const char *)(stream->buf + stream->pos), byte_len, str, wlen );
+            str[wlen] = 0;
+        }
+    }
+    stream->pos += byte_len + sep_len;
     *ret = str;
-    return S_OK;
+    return str ? S_OK : E_OUTOFMEMORY;
+}
+
+static HRESULT write_text_chunk( struct stream *stream, const WCHAR *data, LONG wlen, UINT cp, BOOL is_utf16 )
+{
+    if (wlen <= 0) return S_OK;
+    if (is_utf16)
+        return append_bytes( stream, (const BYTE *)data, wlen * (LONG)sizeof(WCHAR) );
+
+    {
+        int nbytes = WideCharToMultiByte( cp, 0, data, wlen, NULL, 0, NULL, NULL );
+        BYTE *tmp;
+        HRESULT hr;
+        if (nbytes <= 0) return S_OK;
+        if (!(tmp = malloc( nbytes ))) return E_OUTOFMEMORY;
+        WideCharToMultiByte( cp, 0, data, wlen, (char *)tmp, nbytes, NULL, NULL );
+        hr = append_bytes( stream, tmp, nbytes );
+        free( tmp );
+        return hr;
+    }
 }
 
 static HRESULT WINAPI stream_WriteText( _Stream *iface, BSTR data, StreamWriteEnum options )
 {
     struct stream *stream = impl_from_Stream( iface );
+    BOOL is_utf16;
+    UINT cp;
     HRESULT hr;
-    LONG size;
+    LONG wlen;
 
     TRACE( "%p, %s, %u\n", stream, debugstr_w(data), options );
-    if (options != adWriteChar)
-    {
-        FIXME( "options %u not supported\n", options );
-        return E_NOTIMPL;
-    }
-    if (stream->charset && wcscmp( stream->charset, L"Unicode" ))
-    {
-        FIXME( "charset %s not supported\n", debugstr_w(stream->charset) );
-        return E_NOTIMPL;
-    }
-
+    if (stream->state == adStateClosed) return MAKE_ADO_HRESULT( adErrObjectClosed );
     if (stream->type != adTypeText) return MAKE_ADO_HRESULT( adErrIllegalOperation );
+    if (options != adWriteChar && options != adWriteLine)
+        return MAKE_ADO_HRESULT( adErrInvalidArgument );
 
-    size = (lstrlenW( data ) + 1) * sizeof(WCHAR);
-    if ((hr = resize_buffer( stream, stream->size + size )) != S_OK) return hr;
+    cp = get_stream_codepage( stream->charset, &is_utf16 );
 
-    memcpy( stream->buf + stream->pos, data, size );
-    stream->pos += size;
+    /* Write BOM when starting a new empty text stream */
+    if (stream->pos == 0 && stream->size == 0)
+    {
+        if (is_utf16)
+        {
+            static const BYTE bom16[2] = { 0xff, 0xfe };
+            if ((hr = append_bytes( stream, bom16, 2 )) != S_OK) return hr;
+        }
+        else if (cp == CP_UTF8)
+        {
+            static const BYTE bom8[3] = { 0xef, 0xbb, 0xbf };
+            if ((hr = append_bytes( stream, bom8, 3 )) != S_OK) return hr;
+        }
+    }
+
+    wlen = data ? (LONG)SysStringLen( data ) : 0;
+    if (wlen > 0)
+    {
+        if ((hr = write_text_chunk( stream, data, wlen, cp, is_utf16 )) != S_OK)
+            return hr;
+    }
+
+    if (options == adWriteLine)
+    {
+        const WCHAR *sep_w = L"\r\n";
+        LONG sep_len = 2;
+        if (stream->sep == adCR) { sep_w = L"\r"; sep_len = 1; }
+        else if (stream->sep == adLF) { sep_w = L"\n"; sep_len = 1; }
+        if ((hr = write_text_chunk( stream, sep_w, sep_len, cp, is_utf16 )) != S_OK)
+            return hr;
+    }
 
     return S_OK;
 }
