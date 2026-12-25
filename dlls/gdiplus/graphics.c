@@ -150,7 +150,7 @@ static COLORREF get_gdi_brush_color(const GpBrush *brush)
     return ARGB2COLORREF(argb);
 }
 
-static BOOL is_metafile_graphics(const GpGraphics *graphics)
+BOOL is_metafile_graphics(const GpGraphics *graphics)
 {
     return graphics->image && graphics->image_type == ImageTypeMetafile;
 }
@@ -750,6 +750,12 @@ static GpStatus alpha_blend_pixels(GpGraphics *graphics, INT dst_x, INT dst_y,
     const BYTE *src, INT src_width, INT src_height, INT src_stride, PixelFormat fmt)
 {
     return alpha_blend_pixels_hrgn(graphics, dst_x, dst_y, src, src_width, src_height, src_stride, NULL, fmt);
+}
+
+GpStatus gdip_alpha_blend_pixels(GpGraphics *graphics, INT dst_x, INT dst_y,
+    const BYTE *src, INT src_width, INT src_height, INT src_stride, PixelFormat fmt)
+{
+    return alpha_blend_pixels(graphics, dst_x, dst_y, src, src_width, src_height, src_stride, fmt);
 }
 
 static ARGB blend_colors(ARGB start, ARGB end, REAL position)
@@ -2336,7 +2342,7 @@ static GpStatus restore_container(GpGraphics* graphics,
     return Ok;
 }
 
-static GpStatus get_graphics_bounds(GpGraphics* graphics, GpRectF* rect)
+GpStatus get_graphics_bounds(GpGraphics* graphics, GpRectF* rect)
 {
     GpStatus stat = get_graphics_device_bounds(graphics, rect);
 
@@ -3597,8 +3603,11 @@ GpStatus WINGDIPAPI GdipDrawImagePointsRect(GpGraphics *graphics, GpImage *image
         GpRectF rc;
 
         set_rect(&rc, srcx, srcy, srcwidth, srcheight);
+        stat = METAFILE_DrawEmf(graphics, (GpMetafile*)image, points, count, &rc, imageAttributes);
+        if (stat != NotImplemented)
+            return stat;
         return GdipEnumerateMetafileSrcRectDestPoints(graphics, (GpMetafile*)image,
-            points, count, &rc, srcUnit, play_metafile_proc, image, imageAttributes);
+            points, count, &rc, UnitPixel, play_metafile_proc, image, imageAttributes);
     }
     else
     {
@@ -5794,7 +5803,7 @@ GpStatus WINGDIPAPI GdipIsVisiblePoint(GpGraphics *graphics, REAL x, REAL y, BOO
 
     pt.X = x;
     pt.Y = y;
-    if((stat = GdipTransformPoints(graphics, CoordinateSpaceDevice,
+    if((stat = gdip_transform_points(graphics, CoordinateSpaceDevice,
                    CoordinateSpaceWorld, &pt, 1)) != Ok)
         return stat;
 
@@ -5835,7 +5844,7 @@ GpStatus WINGDIPAPI GdipIsVisibleRect(GpGraphics *graphics, REAL x, REAL y, REAL
     pts[1].X = x + width;
     pts[1].Y = y + height;
 
-    if((stat = GdipTransformPoints(graphics, CoordinateSpaceDevice,
+    if((stat = gdip_transform_points(graphics, CoordinateSpaceDevice,
                     CoordinateSpaceWorld, pts, 2)) != Ok)
         return stat;
 
@@ -8160,6 +8169,11 @@ GpStatus WINGDIPAPI GdipTransformPoints(GpGraphics *graphics, GpCoordinateSpace 
     TRACE("(%p, %d, %d, %p, %d)\n", graphics, dst_space, src_space, points, count);
 
     if (src_space == dst_space) return Ok;
+
+    if (dst_space == CoordinateSpaceDevice)
+        dst_space = WineCoordinateSpaceGdiDevice;
+    if (src_space == CoordinateSpaceDevice)
+        src_space = WineCoordinateSpaceGdiDevice;
 
     return gdip_transform_points(graphics, dst_space, src_space, points, count);
 }

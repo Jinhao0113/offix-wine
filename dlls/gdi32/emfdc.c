@@ -1363,8 +1363,9 @@ BOOL EMFDC_ExtTextOut( DC_ATTR *dc_attr, INT x, INT y, UINT flags, const RECT *r
     HDC hdc = dc_attr_handle( dc_attr );
     FLOAT ex_scale, ey_scale;
     EMREXTTEXTOUTW *emr;
-    int text_height = 0, top = y, bottom = y;
+    int text_height = 0, top, bottom;
     int text_width = 0;
+    int bx = x, by = y;
     TEXTMETRICW tm;
     DWORD dx_len, size;
     BOOL ret;
@@ -1372,6 +1373,17 @@ BOOL EMFDC_ExtTextOut( DC_ATTR *dc_attr, INT x, INT y, UINT flags, const RECT *r
     if (!dx && flags & ETO_PDY) return FALSE;
     dx_len = flags & ETO_PDY ? count * 2 : count;
     size = sizeof(*emr) + ((count+1) & ~1) * sizeof(WCHAR) + dx_len * sizeof(INT);
+
+    if (dc_attr->text_align & TA_UPDATECP)
+    {
+        POINT cp;
+        if (GetCurrentPositionEx( hdc, &cp ))
+        {
+            bx = cp.x;
+            by = cp.y;
+        }
+    }
+    top = bottom = by;
 
     TRACE( "%s %s count %d size = %ld\n", debugstr_wn(str, count),
            wine_dbgstr_rect(rect), count, size );
@@ -1433,7 +1445,7 @@ BOOL EMFDC_ExtTextOut( DC_ATTR *dc_attr, INT x, INT y, UINT flags, const RECT *r
             text_height = str_size.cy;
         if (flags & ETO_PDY)
         {
-            int cur_y = y;
+            int cur_y = by;
             for (i = 0; i < count; i++)
             {
                 top = min( top, cur_y );
@@ -1474,18 +1486,18 @@ BOOL EMFDC_ExtTextOut( DC_ATTR *dc_attr, INT x, INT y, UINT flags, const RECT *r
     switch (dc_attr->text_align & (TA_LEFT | TA_RIGHT | TA_CENTER))
     {
     case TA_CENTER:
-        emr->rclBounds.left  = x - (text_width / 2) - 1;
-        emr->rclBounds.right = x + (text_width / 2) + 1;
+        emr->rclBounds.left  = bx - (text_width / 2) - 1;
+        emr->rclBounds.right = bx + (text_width / 2) + 1;
         break;
 
     case TA_RIGHT:
-        emr->rclBounds.left  = x - text_width - 1;
-        emr->rclBounds.right = x;
+        emr->rclBounds.left  = bx - text_width - 1;
+        emr->rclBounds.right = bx;
         break;
 
     default: /* TA_LEFT */
-        emr->rclBounds.left  = x;
-        emr->rclBounds.right = x + text_width + 1;
+        emr->rclBounds.left  = bx;
+        emr->rclBounds.right = bx + text_width + 1;
     }
 
     switch (dc_attr->text_align & (TA_TOP | TA_BOTTOM | TA_BASELINE))

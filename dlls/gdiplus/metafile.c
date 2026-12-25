@@ -920,6 +920,101 @@ static void METAFILE_AdjustFrame(GpMetafile* metafile, const GpPointF *points,
     }
 }
 
+static void METAFILE_AdjustFrameRect(GpMetafile *metafile, const GpRectF *rect,
+    const GpPen *pen)
+{
+    GpPointF corners[4];
+    REAL half;
+
+    if (!metafile->auto_frame || !metafile->record_graphics || !rect)
+        return;
+
+    if (pen && pen->unit == UnitPixel)
+    {
+        GpPointF padded[2];
+        int i;
+
+        corners[0].X = rect->X;
+        corners[0].Y = rect->Y;
+        corners[1].X = rect->X + rect->Width;
+        corners[1].Y = rect->Y;
+        corners[2].X = rect->X;
+        corners[2].Y = rect->Y + rect->Height;
+        corners[3].X = rect->X + rect->Width;
+        corners[3].Y = rect->Y + rect->Height;
+
+        gdip_transform_points(metafile->record_graphics, CoordinateSpaceDevice,
+            CoordinateSpaceWorld, corners, 4);
+
+        padded[0] = padded[1] = corners[0];
+        for (i = 1; i < 4; i++)
+        {
+            if (corners[i].X < padded[0].X) padded[0].X = corners[i].X;
+            if (corners[i].Y < padded[0].Y) padded[0].Y = corners[i].Y;
+            if (corners[i].X > padded[1].X) padded[1].X = corners[i].X;
+            if (corners[i].Y > padded[1].Y) padded[1].Y = corners[i].Y;
+        }
+
+        half = max(pen->width, 1.0f) * 0.5f;
+        padded[0].X -= half;
+        padded[0].Y -= half;
+        padded[1].X += half;
+        padded[1].Y += half;
+
+        METAFILE_AdjustFrame(metafile, padded, 2);
+        return;
+    }
+
+    half = pen ? max(pen->width, 1.0f) * 0.5f : 0.0f;
+
+    corners[0].X = rect->X - half;
+    corners[0].Y = rect->Y - half;
+    corners[1].X = rect->X + rect->Width + half;
+    corners[1].Y = rect->Y - half;
+    corners[2].X = rect->X - half;
+    corners[2].Y = rect->Y + rect->Height + half;
+    corners[3].X = rect->X + rect->Width + half;
+    corners[3].Y = rect->Y + rect->Height + half;
+
+    gdip_transform_points(metafile->record_graphics, CoordinateSpaceDevice,
+        CoordinateSpaceWorld, corners, 4);
+
+    METAFILE_AdjustFrame(metafile, corners, 4);
+}
+
+static void METAFILE_AdjustFramePath(GpMetafile *metafile, GpPath *path,
+    const GpPen *pen)
+{
+    GpRectF bounds;
+
+    if (!metafile->auto_frame || !metafile->record_graphics || !path || path->pathdata.Count < 2)
+        return;
+
+    if (pen && pen->unit == UnitPixel)
+    {
+        GpMatrix matrix;
+        GpPointF corners[2];
+
+        if (get_graphics_transform(metafile->record_graphics, CoordinateSpaceDevice,
+                CoordinateSpaceWorld, &matrix) != Ok)
+            return;
+
+        if (GdipGetPathWorldBounds(path, &bounds, &matrix, pen) != Ok)
+            return;
+
+        corners[0].X = bounds.X;
+        corners[0].Y = bounds.Y;
+        corners[1].X = bounds.X + bounds.Width;
+        corners[1].Y = bounds.Y + bounds.Height;
+
+        METAFILE_AdjustFrame(metafile, corners, 2);
+        return;
+    }
+
+    if (GdipGetPathWorldBounds(path, &bounds, NULL, pen) == Ok)
+        METAFILE_AdjustFrameRect(metafile, &bounds, NULL);
+}
+
 GpStatus METAFILE_GetGraphicsContext(GpMetafile* metafile, GpGraphics **result)
 {
     GpStatus stat;
@@ -1339,7 +1434,7 @@ GpStatus METAFILE_FillRectangles(GpMetafile* metafile, GpBrush* brush,
             corners[3].X = rects[i].X + rects[i].Width;
             corners[3].Y = rects[i].Y + rects[i].Height;
 
-            GdipTransformPoints(metafile->record_graphics, CoordinateSpaceDevice,
+            gdip_transform_points(metafile->record_graphics, CoordinateSpaceDevice,
                 CoordinateSpaceWorld, corners, 4);
 
             METAFILE_AdjustFrame(metafile, corners, 4);
@@ -3834,6 +3929,268 @@ static int CALLBACK enum_metafile_proc(HDC hDC, HANDLETABLE *lpHTable, const ENH
         pStr, data->callback_data);
 }
 
+static void metafile_compute_emf_dst_bounds(const GpMetafile *metafile,
+    const GpPointF playback_points[3], const GpRectF *srcRect, Unit srcUnit, RECT *dst_bounds)
+{
+    REAL bx, by, bw, bh;
+    REAL sx, sy, sw, sh;
+
+    bx = units_to_pixels(metafile->bounds.X, metafile->unit, metafile->image.xres, metafile->printer_display);
+    by = units_to_pixels(metafile->bounds.Y, metafile->unit, metafile->image.yres, metafile->printer_display);
+    bw = units_to_pixels(metafile->bounds.Width, metafile->unit, metafile->image.xres, metafile->printer_display);
+    bh = units_to_pixels(metafile->bounds.Height, metafile->unit, metafile->image.yres, metafile->printer_display);
+
+    sx = units_to_pixels(srcRect->X, srcUnit, metafile->image.xres, metafile->printer_display);
+    sy = units_to_pixels(srcRect->Y, srcUnit, metafile->image.yres, metafile->printer_display);
+    sw = units_to_pixels(srcRect->Width, srcUnit, metafile->image.xres, metafile->printer_display);
+    sh = units_to_pixels(srcRect->Height, srcUnit, metafile->image.yres, metafile->printer_display);
+
+    if (fabsf(sw) > 1e-4f && fabsf(sh) > 1e-4f && bw > 0.0f && bh > 0.0f)
+    {
+        REAL dx = playback_points[1].X - playback_points[0].X;
+        REAL dy = playback_points[2].Y - playback_points[0].Y;
+        dst_bounds->left   = gdip_round(playback_points[0].X + ((bx - sx) / sw) * dx);
+        dst_bounds->right  = gdip_round(playback_points[0].X + ((bx + bw - sx) / sw) * dx);
+        dst_bounds->top    = gdip_round(playback_points[0].Y + ((by - sy) / sh) * dy);
+        dst_bounds->bottom = gdip_round(playback_points[0].Y + ((by + bh - sy) / sh) * dy);
+    }
+    else
+    {
+        dst_bounds->left   = gdip_round(playback_points[0].X);
+        dst_bounds->right  = gdip_round(playback_points[1].X);
+        dst_bounds->top    = gdip_round(playback_points[0].Y);
+        dst_bounds->bottom = gdip_round(playback_points[2].Y);
+    }
+}
+
+GpStatus METAFILE_DrawEmf(GpGraphics *graphics, GpMetafile *metafile,
+    GDIPCONST GpPointF *destPoints, INT count, GDIPCONST GpRectF *srcRect,
+    GDIPCONST GpImageAttributes *imageAttributes)
+{
+    GpPointF pts[3];
+    GpRectF gbounds, cbounds;
+    RECT dst_bounds, clip_rc, ss_bounds;
+    BOOL is_inf = TRUE, is_empty = FALSE;
+    INT w, h, ss, ss_w, ss_h, ox, oy, sx, sy;
+    UINT64 area;
+    BITMAPINFOHEADER bmih;
+    HDC hdc_ss = NULL;
+    HBITMAP hbmp_b = NULL, hbmp_w = NULL, old_bmp = NULL;
+    DWORD *bits_b = NULL, *bits_w = NULL, *out_bits = NULL;
+    int save;
+    GpStatus stat;
+
+    if (!graphics || !metafile || !metafile->hemf || !destPoints || !srcRect || count != 3)
+        return InvalidParameter;
+
+    if (is_metafile_graphics(graphics))
+        return NotImplemented;
+
+    if (metafile->metafile_type != MetafileTypeEmf &&
+        metafile->metafile_type != MetafileTypeWmf &&
+        metafile->metafile_type != MetafileTypeWmfPlaceable)
+        return NotImplemented;
+
+    memcpy(pts, destPoints, sizeof(pts));
+    stat = gdip_transform_points(graphics, CoordinateSpaceDevice, CoordinateSpaceWorld, pts, 3);
+    if (stat != Ok)
+        return NotImplemented;
+
+    if (fabsf(pts[1].Y - pts[0].Y) >= 0.01f || fabsf(pts[2].X - pts[0].X) >= 0.01f ||
+        pts[1].X <= pts[0].X || pts[2].Y <= pts[0].Y)
+        return NotImplemented;
+
+    metafile_compute_emf_dst_bounds(metafile, pts, srcRect, UnitPixel, &dst_bounds);
+    if (dst_bounds.right <= dst_bounds.left || dst_bounds.bottom <= dst_bounds.top)
+        return NotImplemented;
+
+    stat = get_graphics_bounds(graphics, &gbounds);
+    if (stat != Ok)
+        return NotImplemented;
+
+    clip_rc.left   = max((INT)floorf(gbounds.X), (INT)floorf(pts[0].X));
+    clip_rc.top    = max((INT)floorf(gbounds.Y), (INT)floorf(pts[0].Y));
+    clip_rc.right  = min((INT)ceilf(gbounds.X + gbounds.Width), (INT)ceilf(pts[1].X));
+    clip_rc.bottom = min((INT)ceilf(gbounds.Y + gbounds.Height), (INT)ceilf(pts[2].Y));
+
+    if (graphics->clip)
+    {
+        if (GdipIsEmptyRegion(graphics->clip, graphics, &is_empty) == Ok && is_empty)
+            return Ok;
+        if (GdipIsInfiniteRegion(graphics->clip, graphics, &is_inf) == Ok && !is_inf)
+        {
+            if (GdipGetRegionBounds(graphics->clip, graphics, &cbounds) == Ok)
+            {
+                clip_rc.left   = max(clip_rc.left,   (INT)floorf(cbounds.X));
+                clip_rc.top    = max(clip_rc.top,    (INT)floorf(cbounds.Y));
+                clip_rc.right  = min(clip_rc.right,  (INT)ceilf(cbounds.X + cbounds.Width));
+                clip_rc.bottom = min(clip_rc.bottom, (INT)ceilf(cbounds.Y + cbounds.Height));
+            }
+        }
+    }
+
+    if (clip_rc.right <= clip_rc.left || clip_rc.bottom <= clip_rc.top)
+        return Ok;
+
+    w = clip_rc.right - clip_rc.left;
+    h = clip_rc.bottom - clip_rc.top;
+    area = (UINT64)w * (UINT64)h;
+
+    if (area <= (UINT64)768 * 768)
+        ss = 4;
+    else if (area <= (UINT64)1536 * 1536)
+        ss = 2;
+    else
+        ss = 1;
+
+    /* Guard ss_bounds against 32-bit overflow when zoomed way in. */
+    while (ss > 1)
+    {
+        INT64 max_coord = 0;
+        INT64 d0 = (INT64)dst_bounds.left - clip_rc.left;
+        INT64 d1 = (INT64)dst_bounds.top - clip_rc.top;
+        INT64 d2 = (INT64)dst_bounds.right - clip_rc.left;
+        INT64 d3 = (INT64)dst_bounds.bottom - clip_rc.top;
+        if (d0 < 0) d0 = -d0;
+        if (d1 < 0) d1 = -d1;
+        if (d2 < 0) d2 = -d2;
+        if (d3 < 0) d3 = -d3;
+        max_coord = max(max(d0, d1), max(d2, d3));
+        if (max_coord * ss <= 0x0fffffff)
+            break;
+        ss >>= 1;
+    }
+
+    ss_w = w * ss;
+    ss_h = h * ss;
+
+    hdc_ss = CreateCompatibleDC(0);
+    if (!hdc_ss)
+        return NotImplemented;
+
+    memset(&bmih, 0, sizeof(bmih));
+    bmih.biSize = sizeof(bmih);
+    bmih.biWidth = ss_w;
+    bmih.biHeight = -ss_h;
+    bmih.biPlanes = 1;
+    bmih.biBitCount = 32;
+    bmih.biCompression = BI_RGB;
+
+    hbmp_b = CreateDIBSection(hdc_ss, (BITMAPINFO *)&bmih, DIB_RGB_COLORS, (void **)&bits_b, NULL, 0);
+    hbmp_w = CreateDIBSection(hdc_ss, (BITMAPINFO *)&bmih, DIB_RGB_COLORS, (void **)&bits_w, NULL, 0);
+    out_bits = malloc((size_t)w * (size_t)h * 4);
+    if (!hbmp_b || !hbmp_w || !bits_b || !bits_w || !out_bits)
+    {
+        stat = NotImplemented;
+        goto cleanup;
+    }
+
+    memset(bits_b, 0x00, (size_t)ss_w * (size_t)ss_h * 4);
+    memset(bits_w, 0xff, (size_t)ss_w * (size_t)ss_h * 4);
+
+    ss_bounds.left   = (dst_bounds.left   - clip_rc.left) * ss;
+    ss_bounds.top    = (dst_bounds.top    - clip_rc.top)  * ss;
+    ss_bounds.right  = (dst_bounds.right  - clip_rc.left) * ss;
+    ss_bounds.bottom = (dst_bounds.bottom - clip_rc.top)  * ss;
+
+    old_bmp = SelectObject(hdc_ss, hbmp_b);
+    save = SaveDC(hdc_ss);
+    SetStretchBltMode(hdc_ss, STRETCH_HALFTONE);
+    PlayEnhMetaFile(hdc_ss, metafile->hemf, &ss_bounds);
+    RestoreDC(hdc_ss, save);
+
+    SelectObject(hdc_ss, hbmp_w);
+    save = SaveDC(hdc_ss);
+    SetStretchBltMode(hdc_ss, STRETCH_HALFTONE);
+    PlayEnhMetaFile(hdc_ss, metafile->hemf, &ss_bounds);
+    RestoreDC(hdc_ss, save);
+
+    SelectObject(hdc_ss, old_bmp);
+    old_bmp = NULL;
+
+    {
+        const INT n = ss * ss;
+        const INT half_n = n / 2;
+        for (oy = 0; oy < h; ++oy)
+        {
+            const INT base_y = oy * ss;
+            DWORD *dst_row = out_bits + (size_t)oy * (size_t)w;
+            for (ox = 0; ox < w; ++ox)
+            {
+                const INT base_x = ox * ss;
+                INT sum_a = 0, sum_r = 0, sum_g = 0, sum_b = 0;
+                for (sy = 0; sy < ss; ++sy)
+                {
+                    const size_t row_off = (size_t)(base_y + sy) * (size_t)ss_w + (size_t)base_x;
+                    const DWORD *rb_ptr = bits_b + row_off;
+                    const DWORD *rw_ptr = bits_w + row_off;
+                    for (sx = 0; sx < ss; ++sx)
+                    {
+                        DWORD sb = rb_ptr[sx];
+                        DWORD sw = rw_ptr[sx];
+                        INT rb = (sb >> 16) & 0xff;
+                        INT gb = (sb >> 8) & 0xff;
+                        INT bb = sb & 0xff;
+                        INT rw = (sw >> 16) & 0xff;
+                        INT gw = (sw >> 8) & 0xff;
+                        INT bw = sw & 0xff;
+                        INT diff = (rw - rb) + (gw - gb) + (bw - bb);
+                        INT a;
+                        if (diff < 0) diff = 0;
+                        else if (diff > 765) diff = 765;
+                        a = 255 - (diff + 1) / 3;
+                        sum_a += a;
+                        sum_r += rb;
+                        sum_g += gb;
+                        sum_b += bb;
+                    }
+                }
+                if (sum_a == 0)
+                {
+                    dst_row[ox] = 0;
+                }
+                else
+                {
+                    INT out_a = (sum_a + half_n) / n;
+                    if (out_a <= 0)
+                    {
+                        dst_row[ox] = 0;
+                    }
+                    else
+                    {
+                        INT out_r = (sum_r * 255 + sum_a / 2) / sum_a;
+                        INT out_g = (sum_g * 255 + sum_a / 2) / sum_a;
+                        INT out_b = (sum_b * 255 + sum_a / 2) / sum_a;
+                        if (out_a > 255) out_a = 255;
+                        if (out_r > 255) out_r = 255;
+                        if (out_g > 255) out_g = 255;
+                        if (out_b > 255) out_b = 255;
+                        dst_row[ox] = ((DWORD)out_a << 24) | ((DWORD)out_r << 16) |
+                                      ((DWORD)out_g << 8) | (DWORD)out_b;
+                    }
+                }
+            }
+        }
+    }
+
+    if (imageAttributes)
+    {
+        apply_image_attributes(imageAttributes, (BYTE *)out_bits, w, h, w * 4,
+                ColorAdjustTypeDefault, PixelFormat32bppARGB);
+    }
+
+    stat = gdip_alpha_blend_pixels(graphics, clip_rc.left, clip_rc.top,
+            (BYTE *)out_bits, w, h, w * 4, PixelFormat32bppARGB);
+
+cleanup:
+    if (old_bmp) SelectObject(hdc_ss, old_bmp);
+    if (hbmp_b) DeleteObject(hbmp_b);
+    if (hbmp_w) DeleteObject(hbmp_w);
+    if (hdc_ss) DeleteDC(hdc_ss);
+    free(out_bits);
+    return stat;
+}
+
 GpStatus WINGDIPAPI GdipEnumerateMetafileSrcRectDestPoints(GpGraphics *graphics,
     GDIPCONST GpMetafile *metafile, GDIPCONST GpPointF *destPoints, INT count,
     GDIPCONST GpRectF *srcRect, Unit srcUnit, EnumerateMetafileProc callback,
@@ -3869,10 +4226,13 @@ GpStatus WINGDIPAPI GdipEnumerateMetafileSrcRectDestPoints(GpGraphics *graphics,
 
     real_metafile->playback_graphics = graphics;
     real_metafile->playback_dc = NULL;
-    real_metafile->src_rect = *srcRect;
+    real_metafile->src_rect.X = units_to_pixels(srcRect->X, srcUnit, metafile->image.xres, metafile->printer_display);
+    real_metafile->src_rect.Y = units_to_pixels(srcRect->Y, srcUnit, metafile->image.yres, metafile->printer_display);
+    real_metafile->src_rect.Width = units_to_pixels(srcRect->Width, srcUnit, metafile->image.xres, metafile->printer_display);
+    real_metafile->src_rect.Height = units_to_pixels(srcRect->Height, srcUnit, metafile->image.yres, metafile->printer_display);
 
     memcpy(real_metafile->playback_points, destPoints, sizeof(PointF) * 3);
-    stat = GdipTransformPoints(graphics, CoordinateSpaceDevice, CoordinateSpaceWorld, real_metafile->playback_points, 3);
+    stat = gdip_transform_points(graphics, CoordinateSpaceDevice, CoordinateSpaceWorld, real_metafile->playback_points, 3);
 
     if (stat == Ok)
         stat = GdipBeginContainer2(graphics, &state);
@@ -3938,10 +4298,8 @@ GpStatus WINGDIPAPI GdipEnumerateMetafileSrcRectDestPoints(GpGraphics *graphics,
         {
             stat = METAFILE_PlaybackGetDC(real_metafile);
 
-            dst_bounds.left = real_metafile->playback_points[0].X;
-            dst_bounds.right = real_metafile->playback_points[1].X;
-            dst_bounds.top = real_metafile->playback_points[0].Y;
-            dst_bounds.bottom = real_metafile->playback_points[2].Y;
+            metafile_compute_emf_dst_bounds(real_metafile, real_metafile->playback_points,
+                &real_metafile->src_rect, UnitPixel, &dst_bounds);
         }
 
         if (stat == Ok)
@@ -4306,6 +4664,7 @@ GpStatus WINGDIPAPI GdipCreateMetafileFromEmf(HENHMETAFILE hemf, BOOL delete,
 GpStatus WINGDIPAPI GdipCreateMetafileFromWmf(HMETAFILE hwmf, BOOL delete,
     GDIPCONST WmfPlaceableFileHeader * placeable, GpMetafile **metafile)
 {
+    METAFILEPICT mfp, *pmfp = NULL;
     UINT read;
     BYTE *copy;
     HENHMETAFILE hemf;
@@ -4323,7 +4682,22 @@ GpStatus WINGDIPAPI GdipCreateMetafileFromWmf(HMETAFILE hwmf, BOOL delete,
     copy = malloc(read);
     GetMetaFileBitsEx(hwmf, read, copy);
 
-    hemf = SetWinMetaFileBits(read, copy, NULL, NULL);
+    if (placeable && placeable->Inch)
+    {
+        INT w = placeable->BoundingBox.Right - placeable->BoundingBox.Left;
+        INT h = placeable->BoundingBox.Bottom - placeable->BoundingBox.Top;
+        if (w > 0 && h > 0)
+        {
+            mfp.mm = MM_ANISOTROPIC;
+            mfp.xExt = MulDiv(w, 2540, placeable->Inch);
+            mfp.yExt = MulDiv(h, 2540, placeable->Inch);
+            mfp.hMF = NULL;
+            if (mfp.xExt > 0 && mfp.yExt > 0)
+                pmfp = &mfp;
+        }
+    }
+
+    hemf = SetWinMetaFileBits(read, copy, NULL, pmfp);
     free(copy);
 
     /* FIXME: We should store and use hwmf instead of converting to hemf */
@@ -4936,6 +5310,23 @@ GpStatus METAFILE_DrawImagePointsRect(GpMetafile *metafile, GpImage *image,
     draw_image_record->count = 3;
     memcpy(draw_image_record->PointData.pointsF, points, 3 * sizeof(*points));
     METAFILE_WriteRecords(metafile);
+
+    if (metafile->auto_frame && metafile->record_graphics)
+    {
+        GpPointF corners[4];
+
+        corners[0] = points[0];
+        corners[1] = points[1];
+        corners[2] = points[2];
+        corners[3].X = points[1].X + points[2].X - points[0].X;
+        corners[3].Y = points[1].Y + points[2].Y - points[0].Y;
+
+        gdip_transform_points(metafile->record_graphics, CoordinateSpaceDevice,
+            CoordinateSpaceWorld, corners, 4);
+
+        METAFILE_AdjustFrame(metafile, corners, 4);
+    }
+
     return Ok;
 }
 
@@ -5192,6 +5583,7 @@ GpStatus METAFILE_DrawPath(GpMetafile *metafile, GpPen *pen, GpPath *path)
     draw_path_record->PenId = pen_id;
 
     METAFILE_WriteRecords(metafile);
+    METAFILE_AdjustFramePath(metafile, path, pen);
     return Ok;
 }
 
@@ -5231,6 +5623,7 @@ GpStatus METAFILE_DrawEllipse(GpMetafile *metafile, GpPen *pen, GpRectF *rect)
         memcpy(&record->RectData.rectF, rect, sizeof(*rect));
 
     METAFILE_WriteRecords(metafile);
+    METAFILE_AdjustFrameRect(metafile, rect, pen);
     return Ok;
 }
 
@@ -5272,6 +5665,7 @@ GpStatus METAFILE_FillPath(GpMetafile *metafile, GpBrush *brush, GpPath *path)
     }
 
     METAFILE_WriteRecords(metafile);
+    METAFILE_AdjustFramePath(metafile, path, NULL);
     return Ok;
 }
 
@@ -5321,6 +5715,7 @@ GpStatus METAFILE_FillEllipse(GpMetafile *metafile, GpBrush *brush, GpRectF *rec
         memcpy(&record->RectData.rectF, rect, sizeof(*rect));
 
     METAFILE_WriteRecords(metafile);
+    METAFILE_AdjustFrameRect(metafile, rect, NULL);
     return Ok;
 }
 
@@ -5374,6 +5769,7 @@ GpStatus METAFILE_FillPie(GpMetafile *metafile, GpBrush *brush, const GpRectF *r
         memcpy(&record->RectData.rectF, rect, sizeof(*rect));
 
     METAFILE_WriteRecords(metafile);
+    METAFILE_AdjustFrameRect(metafile, rect, NULL);
     return Ok;
 }
 
@@ -5531,6 +5927,15 @@ GpStatus METAFILE_DrawDriverString(GpMetafile *metafile, GDIPCONST UINT16 *text,
 
     METAFILE_WriteRecords(metafile);
 
+    if (metafile->auto_frame && metafile->record_graphics)
+    {
+        GpRectF bounds;
+
+        if (GdipMeasureDriverString(metafile->record_graphics, text, length, font,
+                positions, flags, matrix, &bounds) == Ok)
+            METAFILE_AdjustFrameRect(metafile, &bounds, NULL);
+    }
+
     return Ok;
 }
 
@@ -5577,6 +5982,19 @@ GpStatus METAFILE_FillRegion(GpMetafile* metafile, GpBrush* brush, GpRegion* reg
         fill_region_record->data.BrushId = brush_id;
 
     METAFILE_WriteRecords(metafile);
+
+    if (metafile->auto_frame && metafile->record_graphics)
+    {
+        BOOL is_empty = FALSE, is_inf = TRUE;
+        GpRectF bounds;
+
+        if (GdipIsEmptyRegion(region, metafile->record_graphics, &is_empty) == Ok && !is_empty &&
+            GdipIsInfiniteRegion(region, metafile->record_graphics, &is_inf) == Ok && !is_inf &&
+            GdipGetRegionBounds(region, metafile->record_graphics, &bounds) == Ok)
+        {
+            METAFILE_AdjustFrameRect(metafile, &bounds, NULL);
+        }
+    }
 
     return Ok;
 }
@@ -5633,6 +6051,12 @@ GpStatus METAFILE_DrawRectangles(GpMetafile *metafile, GpPen *pen, const GpRectF
 
     METAFILE_WriteRecords(metafile);
 
+    if (metafile->auto_frame && metafile->record_graphics)
+    {
+        for (i = 0; i < count; i++)
+            METAFILE_AdjustFrameRect(metafile, &rects[i], pen);
+    }
+
     return Ok;
 }
 
@@ -5677,6 +6101,7 @@ GpStatus METAFILE_DrawArc(GpMetafile *metafile, GpPen *pen, const GpRectF *rect,
         memcpy(&record->RectData.rectF, rect, sizeof(*rect));
 
     METAFILE_WriteRecords(metafile);
+    METAFILE_AdjustFrameRect(metafile, rect, pen);
 
     return Ok;
 }

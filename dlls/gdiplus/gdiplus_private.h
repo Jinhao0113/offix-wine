@@ -92,6 +92,13 @@ extern GpStatus graphics_from_image(GpImage *image, GpGraphics **graphics);
 extern GpStatus encode_image_png(GpImage *image, IStream* stream, GDIPCONST EncoderParameters* params);
 extern GpStatus terminate_encoder_wic(GpImage *image);
 
+extern BOOL is_metafile_graphics(const GpGraphics *graphics);
+extern GpStatus get_graphics_bounds(GpGraphics *graphics, GpRectF *rect);
+extern GpStatus gdip_alpha_blend_pixels(GpGraphics *graphics, INT dst_x, INT dst_y,
+    const BYTE *src, INT src_width, INT src_height, INT src_stride, PixelFormat fmt);
+extern GpStatus METAFILE_DrawEmf(GpGraphics *graphics, GpMetafile *metafile,
+    GDIPCONST GpPointF *destPoints, INT count, GDIPCONST GpRectF *srcRect,
+    GDIPCONST GpImageAttributes *imageAttributes);
 extern GpStatus METAFILE_GetGraphicsContext(GpMetafile* metafile, GpGraphics **result);
 extern GpStatus METAFILE_GetDC(GpMetafile* metafile, HDC *hdc);
 extern GpStatus METAFILE_ReleaseDC(GpMetafile* metafile, HDC hdc);
