@@ -1,168 +1,87 @@
-## INTRODUCTION
+# offix-wine
 
-Wine is a program which allows running Microsoft Windows programs
-(including Windows 3.x, Win32, and Win64 executables) on Unix.
-It consists of a program loader which loads and executes a Microsoft
-Windows binary, and a library (called Winelib) that implements Windows
-API calls using their Unix, X11 or Mac equivalents.  The library may also
-be used for porting Windows code into native Unix executables.
+**`offix-wine`** (branch `office-2024`, based on upstream Wine `wine-12.0-rc3`) is a self-maintained WoW64 Wine fork powering [Offix](https://github.com/Jinhao0113/offix) — running **Microsoft Office Home 2024 (Word, Excel, PowerPoint)** and broader Win32 desktop / scientific workloads (including verified **OriginPro 2027** `page.aa=1` anti-aliased GDI+/EMF+ rendering) cleanly on modern Linux desktops.
 
-Wine is free software, released under the GNU LGPL; see the file
-LICENSE for the details.
+All changes live directly as git commits on top of `wine-12.0-rc3` (no external patch queue, no binary byte-patches, no forwarding shims).
 
+- Chinese README: [documentation/README-zh_cn.md](documentation/README-zh_cn.md)
+- Detailed technical changelog: [documentation/CHANGES-OFFIX.md](documentation/CHANGES-OFFIX.md)
+- License: GNU LGPL-2.1-or-later ([LICENSE](LICENSE), [COPYING.LIB](COPYING.LIB))
 
-## QUICK START
+## Key Changes Over Upstream Wine 12.0-rc3
 
-From the top-level directory of the Wine source (which contains this file),
-run:
+- **Native Wayland display (`winewayland.drv`)**:
+  - Default driver order changed to `mac,wayland,x11` (`programs/explorer/desktop.c`).
+  - Win32 child `client_surface` and popup `wl_subsurface` Z-order restacking (fixing Excel grids and Ribbon dropdowns), owned modal `xdg_toplevel_set_parent`, borderless Office framing (`dwmapi`), and maximize/restore geometry sync.
+  - Per-app desktop `app_id` mapping, `zxdg_exporter_v2` transient parent handles for native `xdg-desktop-portal` file dialogs (`comdlg32/host_dialog.c`), `xdg_activation_v1` focus handoff, fractional/integer HiDPI (`wp_fractional_scale_v1` + `wp_viewporter`), `zwp_text_input_v3` IME + `msctf` TSF caret tracking, headless/DPMS output fallback, and multi-MIME clipboard support.
+- **Dual Desktop UI Theme Engine**:
+  - Shared theme engine (`include/wine/modern_ui.h`) with switchable **Windows 10 Classic** (`win10`) and **Linux GNOME / Adwaita Light** (`gnome`) styles across `uxtheme`, `win32u/defwnd.c`, `user32`, `comctl32`, `comctl32_v6`, `credui`, `shell32`, `wineboot`, and `winecfg` (plus `po/zh_CN.po` translations).
+  - Persistent display backend selector (`Wayland` / `Auto` / `X11`), UI style switcher, and Direct2D antialiasing controls inside `winecfg`.
+- **Typography, Direct2D/DXGI & Scientific Vector Rendering**:
+  - DirectWrite quarter-pixel subpixel glyph origin caching/rasterization (`dlls/dwrite`) and FreeType `FT_Outline_EmboldenXY` stem darkening + legacy `GASP_DOGRAY` bypass (`dlls/win32u/freetype.c`).
+  - Direct2D HiDPI clip/units fixes, SVG root element, command-list/effect playback with custom vertex shaders & constant buffers, configurable shader / 4× MSAA antialiasing (`dlls/d2d1`), and flip-swapchain backbuffer copy preservation (`dlls/dxgi`).
+  - HarfBuzz font subsetting (`dlls/fontsub`) for EMF-to-PDF export.
+  - Root-cause GDI+/EMF+ fixes: `GdipTransformPoints` device-space `gdi_transform` mapping (`dlls/gdiplus/graphics.c`), EMF+ `auto_frame` bounds accumulation (`dlls/gdiplus/metafile.c`), and `TA_UPDATECP` text bounds (`dlls/gdi32/emfdc.c`) — eliminating double-scaling and clipped/shifted exports without native `GdiPlus.dll`.
+- **Offline-Clean Addon Policy (No Auto-Download)**:
+  - Removed `dlls/appwiz.cpl/addons.c`, all Gecko/Mono download URLs, download/SHA/install dialogs, and implicit `~/.cache/wine` MSI auto-installation.
+  - `control.exe appwiz.cpl install_gecko` / `install_mono` log a warning and return `TRUE` immediately so `shell32/control.c` does not open Add/Remove Programs.
+  - `mshtml` retains explicit local `GeckoPath` / datadir / unix lookup helpers, and `mscoree` retains local runtime lookup helpers.
+- **Office 2024 Win32, COM, WinRT, WMI, Networking & Licensing**:
+  - `sppc/slc` license store, `pkeyconfig-office.xrm-ms` validation, KMS v6 client, and honest `SL_E_NOT_SUPPORTED` for `SLSetAuthenticationData` (never bypasses Microsoft licensing).
+  - `efswrt` `ProtectionPolicyManager` WinRT stub, `wbemprox/wbemdisp/wscript` `SoftwareLicensing*` WMI + `IServiceProvider`, `combase/oleaut32` fixes, `kernel32/kernelbase/user32` Office 2024 APIs & WebView2 159 guards, `wintrust/virtdisk/xmllite`, `windows.globalization/windows.web`, `wininet/winhttp`, and `msado15/shcore/shell32` improvements.
 
+See [documentation/CHANGES-OFFIX.md](documentation/CHANGES-OFFIX.md) for the full subsystem breakdown and commit map.
+
+## Building from Source (WoW64)
+
+Target platform: `x86_64` Linux (tested on **Ubuntu 26.04 LTS**). If building inside the [Offix](https://github.com/Jinhao0113/offix) superproject, prefer running `./scripts/build-wine.sh` from the repository root, which handles configure checks, `libxkbregistry-dev` sysroot fallback, and PE export/resource verification automatically.
+
+### Key Build Dependencies (Ubuntu / Debian)
+
+```bash
+sudo apt-get install --no-install-recommends \
+  build-essential gcc-mingw-w64-x86-64-posix gcc-mingw-w64-i686-posix \
+  bison flex autoconf pkg-config gettext perl git \
+  libgnutls28-dev libfreetype-dev libfontconfig-dev \
+  libwayland-dev wayland-protocols libxkbcommon-dev libxkbregistry-dev \
+  libx11-dev libxext-dev libxrender-dev libxrandr-dev libxcursor-dev \
+  libxi-dev libxcomposite-dev libxfixes-dev libxinerama-dev libxxf86vm-dev \
+  libvulkan-dev libgl-dev libegl-dev libharfbuzz-dev \
+  libpulse-dev libasound2-dev libcups2-dev libdbus-1-dev libudev-dev
 ```
-./configure
-make
-```
 
-Then either install Wine:
+### Standalone Out-of-Tree Build
 
-```
+```bash
+mkdir -p ../offix-wine-build && cd ../offix-wine-build
+../wine/configure --prefix="$HOME/.local/share/office-for-linux/wine" --enable-archs=i386,x86_64
+make -j"$(nproc)"
 make install
 ```
 
-Or run Wine directly from the build directory:
+> Note: Because automatic Gecko/Mono downloading is removed, prefixes requiring MSHTML/Gecko must explicitly configure `HKLM\Software\Wine\MSHTML\<ver>\GeckoPath` (or place Gecko in a supported local directory).
 
-```
-./wine notepad
-```
+## Runtime Configuration Knobs
 
-Run programs as `wine program`. For more information and problem
-resolution, read the rest of this file, the Wine man page, and
-especially the wealth of information found at https://www.winehq.org.
+| Environment Variable / Registry Key | Values / Purpose |
+|---|---|
+| `WINE_UI_STYLE` / `HKCU\Software\Wine\UI\Style` | `win10` (default, Windows 10 Classic) or `gnome` (Linux GNOME / Adwaita Light) |
+| `WINE_D2D_AA_MODE` / `HKCU\Software\Wine\Direct2D\AntialiasMode` | `shader` (default), `msaa` (4× MSAA), `both`, or `off` (also supports `AppDefaults\<exe>\Direct2D`) |
+| `HKCU\Software\Wine\Drivers\Graphics` | Graphics driver order (`wayland`, `wayland,x11`, or `x11`; default `mac,wayland,x11`) |
+| `HKCU\Software\Wine\Drivers\DisplayBackend` | Persistent `winecfg` backend preference (`wayland`, `auto`, or `x11`) |
+| `OFFICE_UNDECORATED=1` | Strip outer Office window frame border strip (`dwmapi`) |
+| `HKLM\Software\Wine\MSHTML\<ver>\GeckoPath` | Explicit local path to Wine Gecko directory (no auto-download fallback) |
 
+## Maintaining & Rebasing
 
-## REQUIREMENTS
+- Upstream remote: `https://github.com/wine-mirror/wine.git` (base tag: `wine-12.0-rc3`)
+- Fork remote: `https://github.com/Jinhao0113/offix-wine.git` (branch: `office-2024`)
+- Inspect fork commits: `git log --oneline wine-12.0-rc3..HEAD`
 
-To compile and run Wine, you must have one of the following:
+## Upstream Wine, Bug Reporting & License
 
-- Linux version 2.6.22 or later
-- FreeBSD 12.4 or later
-- Solaris x86 9 or later
-- NetBSD-current
-- macOS 10.15 or later (for x86_64), or macOS 27 (for ARM64)
+`offix-wine` is derived from **Wine** (<https://www.winehq.org/>), released under the GNU Lesser General Public License v2.1 or later (see [LICENSE](LICENSE) and [COPYING.LIB](COPYING.LIB)).
 
-As Wine requires kernel-level thread support to run, only the operating
-systems mentioned above are supported.  Other operating systems which
-support kernel threads may be supported in the future.
-
-**FreeBSD info**:
-  See https://wiki.freebsd.org/Wine for more information.
-
-**Solaris info**:
-  You will most likely need to build Wine with the GNU toolchain
-  (gcc, gas, etc.). Warning : installing gas does *not* ensure that it
-  will be used by gcc. Recompiling gcc after installing gas or
-  symlinking cc, as and ld to the gnu tools is said to be necessary.
-
-**NetBSD info**:
-  Make sure you have the USER_LDT, SYSVSHM, SYSVSEM, and SYSVMSG options
-  turned on in your kernel.
-
-**macOS info**:
-  You need Xcode/Xcode Command Line Tools or Apple cctools.
-
-**Supported file systems**:
-  Wine should run on most file systems. A few compatibility problems
-  have also been reported using files accessed through Samba. Also,
-  NTFS does not provide all the file system features needed by some
-  applications.  Using a native Unix file system is recommended.
-
-**Basic requirements**:
-  You need to have the X11 development include files installed
-  (called xorg-dev in Debian and libX11-devel in Red Hat).
-  Of course you also need make (most likely GNU make).
-  You also need flex version 2.5.33 or later and bison.
-
-**Optional support libraries**:
-  Configure will display notices when optional libraries are not found
-  on your system. See https://gitlab.winehq.org/wine/wine/-/wikis/Building-Wine
-  for hints about the packages you should install. On 64-bit
-  platforms, you have to make sure to install the 32-bit versions of
-  these libraries.
-
-
-## COMPILATION
-
-To build Wine, do:
-
-```
-./configure
-make
-```
-
-This will build the program "wine" and numerous support libraries/binaries.
-The program "wine" will load and run Windows executables.
-The library "libwine" ("Winelib") can be used to compile and link
-Windows source code under Unix.
-
-To see compile configuration options, do `./configure --help`.
-
-For more information, see https://gitlab.winehq.org/wine/wine/-/wikis/Building-Wine
-
-
-## SETUP
-
-Once Wine has been built correctly, you can do `make install`; this
-will install the wine executable and libraries, the Wine man page, and
-other needed files.
-
-Don't forget to uninstall any conflicting previous Wine installation
-first.  Try either `dpkg -r wine` or `rpm -e wine` or `make uninstall`
-before installing.
-
-Once installed, you can run the `winecfg` configuration tool. See the
-Support area at https://www.winehq.org/ for configuration hints.
-
-
-## RUNNING PROGRAMS
-
-When invoking Wine, you may specify the entire path to the executable,
-or a filename only.
-
-For example, to run Notepad:
-
-```
-wine notepad            (using the search Path as specified in
-wine notepad.exe         the registry to locate the file)
-
-wine c:\\windows\\notepad.exe      (using DOS filename syntax)
-
-wine ~/.wine/drive_c/windows/notepad.exe  (using Unix filename syntax)
-
-wine notepad.exe readme.txt          (calling program with parameters)
-```
-
-Wine is not perfect, so some programs may crash. If that happens you
-will get a crash log that you should attach to your report when filing
-a bug.
-
-
-## GETTING MORE INFORMATION
-
-- **WWW**: A great deal of information about Wine is available from WineHQ at
-	https://www.winehq.org/ : various Wine Guides, application database,
-	bug tracking. This is probably the best starting point.
-
-- **FAQ**: The Wine FAQ is located at https://gitlab.winehq.org/wine/wine/-/wikis/FAQ
-
-- **Wiki**: The Wine Wiki is located at https://gitlab.winehq.org/wine/wine/-/wikis/
-
-- **Gitlab**: Wine development is hosted at https://gitlab.winehq.org
-
-- **Mailing lists**:
-	There are several mailing lists for Wine users and developers; see
-	https://gitlab.winehq.org/wine/wine/-/wikis/Forums for more
-	information.
-
-- **Bugs**: Report bugs to Wine Bugzilla at https://bugs.winehq.org
-	Please search the bugzilla database to check whether your
-	problem is already known or fixed before posting a bug report.
-
-- **IRC**: Online help is available at channel `#WineHQ` on irc.libera.chat.
+- **Do not report `offix-wine`-specific bugs to upstream Wine Bugzilla** unless you have reproduced them on unmodified upstream Wine. Report fork issues in <https://github.com/Jinhao0113/offix>.
+- Upstream resources: [WineHQ](https://www.winehq.org/), [Wine Wiki](https://gitlab.winehq.org/wine/wine/-/wikis/), [Wine GitLab](https://gitlab.winehq.org/wine/wine), [Bugzilla](https://bugs.winehq.org/).
+- Upstream author and maintainer lists are preserved in [AUTHORS](AUTHORS) and [MAINTAINERS](MAINTAINERS).

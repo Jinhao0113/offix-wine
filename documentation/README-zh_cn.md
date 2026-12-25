@@ -1,147 +1,87 @@
-## 简介
+# offix-wine
 
-Wine 是能够使 Microsoft Windows 程序（包括 Windows 3.x、Win32
-以及 Win64 可执行程序）在 Unix 上运行的应用程序。
-它包含一个用来加载并执行 Microsoft Windows 二进制程序的程序加载器，
-以及一个使用 Unix 或 X11 的等价功能实现 Windows API 调用的函数库
-（名称为 Winelib）。这个库也可用来将 Windows 代码移植为原生 Unix
-可执行程序。
+**`offix-wine`**（分支 `office-2024`，基于上游 Wine `wine-12.0-rc3`）是为 [Offix](https://github.com/Jinhao0113/offix) 维护的 WoW64 Wine 分支，用于在现代 Linux 桌面上运行 **Microsoft Office Home 2024（Word、Excel、PowerPoint）** 以及更多 Win32 桌面与科研软件（已实测通过 **OriginPro 2027** `page.aa=1` 抗锯齿 GDI+/EMF+ 实时渲染与 PNG 导出）。
 
-Wine 是自由软件，在 GNU LGPL 协议下发布；请查看 LICENSE 文件以了解
-详情。
+全部改动均以干净的 Git 提交直接维护在 `wine-12.0-rc3` 之上（无外部 `.patch` 队列、无二进制字节补丁、无转发 shim）。
 
+- 英文 README：[../README.md](../README.md)
+- 详细技术变更清单：[CHANGES-OFFIX.md](CHANGES-OFFIX.md)
+- 许可证：GNU LGPL-2.1-or-later（[../LICENSE](../LICENSE)、[../COPYING.LIB](../COPYING.LIB)）
 
-## 快速开始
+## 相对上游 Wine 12.0-rc3 的核心改进
 
-当您从源代码编译时，我们建议您使用 Wine Installer 来构建、安装 Wine。
-从 Wine 源代码的顶层目录开始（即包含本文件的目录[译注：指顶层的 README
-文件]），运行：
+- **原生 Wayland 显示驱动（`winewayland.drv`）**：
+  - 默认图形驱动顺序调整为 `mac,wayland,x11`（`programs/explorer/desktop.c`）。
+  - 支持 Win32 子窗口 `client_surface` 与弹出菜单 `wl_subsurface` Z 序重排（修复 Excel 网格与 Ribbon 下拉框）、模态窗口 `xdg_toplevel_set_parent`、无边框 Office 外框裁剪（`dwmapi`）及最大化/还原几何同步。
+  - 支持按应用映射 `app_id`、通过 `zxdg_exporter_v2` 导出句柄供 `xdg-desktop-portal` 原生文件对话框挂载父窗口（`comdlg32/host_dialog.c`）、`xdg_activation_v1` 窗口激活、分数/整数 HiDPI（`wp_fractional_scale_v1` + `wp_viewporter`）、`zwp_text_input_v3` 输入法与 `msctf` TSF 光标跟随、无头/DPMS 输出回退及多 MIME 剪贴板。
+- **Windows 10 / GNOME 双套桌面 UI 主题引擎**：
+  - 共享主题引擎（`include/wine/modern_ui.h`），可在 **Windows 10 经典**（`win10`）与 **Linux GNOME / Adwaita 浅色**（`gnome`）之间切换，覆盖 `uxtheme`、`win32u/defwnd.c`、`user32`、`comctl32`、`comctl32_v6`、`credui`、`shell32`、`wineboot` 与 `winecfg`（含 `po/zh_CN.po` 汉化）。
+  - `winecfg` 内置显示后端（`Wayland` / `Auto` / `X11`）、UI 风格与 Direct2D 抗锯齿模式配置。
+- **字体排版、Direct2D/DXGI 与科研矢量渲染**：
+  - `dlls/dwrite` 1/4 像素亚像素字形定位缓存与光栅化，`dlls/win32u/freetype.c` 支持 `FT_Outline_EmboldenXY` 笔画加粗并绕过旧版 `GASP_DOGRAY` 降级限制。
+  - `dlls/d2d1` 修复 HiDPI 裁剪/单位、补齐 SVG 根元素、命令列表/特效回放（含自定义特效顶点着色器与常量缓冲）、着色器解析与 4× MSAA 抗锯齿；`dlls/dxgi` 在 Flip 交换链后保留后缓冲拷贝。
+  - `dlls/fontsub` 实现 HarfBuzz 字体子集化以支持 EMF 转 PDF。
+  - GDI+/EMF+ 根因修复：`dlls/gdiplus/graphics.c` 在 `GdipTransformPoints` 中正确包含 `gdi_transform`、`dlls/gdiplus/metafile.c` 补全 EMF+ `auto_frame` 包围框累积、`dlls/gdi32/emfdc.c` 尊重 `TA_UPDATECP` 文本包围框——无需原生 `GdiPlus.dll` 即可消除双重缩放与导出偏移。
+- **纯净离线运行时策略（移除自动下载）**：
+  - 删除 `dlls/appwiz.cpl/addons.c`，彻底清除 Gecko/Mono 下载地址、下载/校验/安装对话框及 `~/.cache/wine` MSI 隐式自动安装。
+  - `control.exe appwiz.cpl install_gecko` / `install_mono` 输出警告并立即返回 `TRUE`，防止 `shell32/control.c` 回退打开添加/删除程序。
+  - `mshtml` 保留显式本地 `GeckoPath` / datadir / unix 查找逻辑，`mscoree` 保留本地运行时查找逻辑。
+- **Office 2024 Win32 / COM / WinRT / WMI / 网络与授权支持**：
+  - `sppc/slc` 许可存储、`pkeyconfig-office.xrm-ms` 校验与 KMS v6 客户端（`SLSetAuthenticationData` 诚实返回 `SL_E_NOT_SUPPORTED`，不绕过微软授权）。
+  - `efswrt` `ProtectionPolicyManager` WinRT stub、`wbemprox/wbemdisp/wscript`、`combase/oleaut32`、`kernel32/kernelbase/user32`、`wintrust/virtdisk/xmllite`、`windows.globalization/windows.web`、`wininet/winhttp` 以及 `msado15/shcore/shell32` 等兼容性修复。
 
-```
-./configure
-make
-```
+完整模块清单与提交映射见 [CHANGES-OFFIX.md](CHANGES-OFFIX.md)。
 
-运行程序时，请使用`wine [程序名]`的语法。如需了解更多信息或解决遇到的
-问题，您可以继续阅读本文件的剩余部分，或阅读 Wine 的手册页。
-需特别指出的是，您可以在网站：https://www.winehq.org 上找到十分丰富
-的信息。
+## 从源码构建（WoW64）
 
+目标平台：`x86_64` Linux（已在 **Ubuntu 26.04 LTS** 实测）。若在 [Offix](https://github.com/Jinhao0113/offix) 主仓库中构建，建议直接运行 `./scripts/build-wine.sh`（自动完成依赖校验、`libxkbregistry-dev` 本地 sysroot 回退与 PE 导出/资源校验）。
 
-## 系统需求
+### 主要构建依赖（Ubuntu / Debian）
 
-要想成功编译并运行 Wine，您必须使用以下列出的操作系统之一：
-
-- Linux 2.6.22 或更新版本
-- FreeBSD 12.4 或更新版本
-- Solaris x86 9 或更新版本
-- NetBSD-current
-- macOS 10.15 或更新版本
-
-鉴于运行 Wine 需要内核级别的线程支持，仅以上提及的操作系统能被支持。
-其它拥有内核线程的操作系统可能在未来得到支持。
-
-**FreeBSD 信息**：
-  请查看 https://wiki.freebsd.org/Wine 以了解更多信息。
-
-**Solaris 信息**：
-  您大部分情况下可能需要使用 GNU 工具链（gcc、gas 等）来构建 Wine。
-  警告：安装 gas *不能* 确保它被 gcc 所使用。您可能需要在安装 gas
-  之后重编译 gcc，或是将 cc、as 和 ld 符号链接至 GNU 版的对应工具。
-
-**NetBSD 信息**：
-  请确保您在内核中启用了 USER_LDT、SYSVSHM、SYSVSEM 和 SYSVMSG 选项。
-
-**Mac OS X 信息**:
-  您需要 Xcode/Xcode Command Line Tools 或者 Apple cctools。
-
-**支持的文件系统**：
-  Wine 应当能在大多数文件系统上工作。有一些被报告的兼容性问题，
-  主要与使用 Samba 访问文件有关。另外，NTFS 不能提供一些应用所
-  需要的某些文件系统的特定功能。综上所述，建议您使用原生的 Unix
-  文件系统。
-
-**基本要求**：
-  您需要安装 X11 开发用头文件（在 Debian 中可能被称为 xorg-dev
-  ，在 Red Hat 中可能被称为 libX11-devel）。
-  当然您同样需要“make”工具（一般应当为 GNU make）。
-  您也需要 flex 的 2.5.33 版或更新版本，以及 bison 工具。
-
-**可选的支持库**：
-  当可选的函数库无法在您的系统中找到时，configure 会显示对应的提示信息。
-  请查看 https://gitlab.winehq.org/wine/wine/-/wikis/Building-Wine 以了解您应当安装的
-  软件包的信息。
-  在 64 位平台上，如果以 32 位的方式编译 Wine（这是默认情况），您必须确保
-  对应函数库的 32 位版本已被安装。
-
-## 编译
-
-如果您选择不使用 wineinstall 工具，请运行下列的命令以构建 Wine：
-
-```
-./configure
-make
+```bash
+sudo apt-get install --no-install-recommends \
+  build-essential gcc-mingw-w64-x86-64-posix gcc-mingw-w64-i686-posix \
+  bison flex autoconf pkg-config gettext perl git \
+  libgnutls28-dev libfreetype-dev libfontconfig-dev \
+  libwayland-dev wayland-protocols libxkbcommon-dev libxkbregistry-dev \
+  libx11-dev libxext-dev libxrender-dev libxrandr-dev libxcursor-dev \
+  libxi-dev libxcomposite-dev libxfixes-dev libxinerama-dev libxxf86vm-dev \
+  libvulkan-dev libgl-dev libegl-dev libharfbuzz-dev \
+  libpulse-dev libasound2-dev libcups2-dev libdbus-1-dev libudev-dev
 ```
 
-这样将会构建“wine”程序和大量的支持库/二进制文件。
-“wine”程序可以加载并运行 Windows 可执行文件。
-“libwine”（“Winelib”）函数库可被用来在 Unix 下编译并链接 Windows
-程序的源码。
+### 独立目录构建
 
-如需查看编译配置选项，请使用`./configure --help`。
-
-## 安装
-
-一旦 Wine 已被正确构建，您可以进行`make install`；该操作将安装 wine
-可执行文件、函数库、Wine 手册页以及其它需要使用的文件。
-
-不要忘记事先卸载先前任何安装过的、会引起冲突的 Wine 软件集。
-请在安装前尝试`dpkg -r wine`、`rpm -e wine`或`make uninstall`。
-
-一旦安装完成，您可以运行`winecfg`配置工具。请参考 https://www.winehq.org/
-网站中的支持页面以了解配置技巧。
-
-
-## 运行程序
-
-当您调用 Wine 时，您可以指定指向可执行文件的整个路径，或是仅指定文件名
-信息。
-
-例如，如需运行 Notepad：
-
-```
-wine notepad            (使用注册表中指定的搜索路径来
-wine notepad.exe         定位文件)
-
-wine c:\\windows\\notepad.exe      (使用 DOS 文件名语法)
-
-wine ~/.wine/drive_c/windows/notepad.exe  (使用 Unix 文件名语法)
-
-wine notepad.exe readme.txt          (带参数调用程序)
+```bash
+mkdir -p ../offix-wine-build && cd ../offix-wine-build
+../wine/configure --prefix="$HOME/.local/share/office-for-linux/wine" --enable-archs=i386,x86_64
+make -j"$(nproc)"
+make install
 ```
 
-Wine 不是十全十美的，所以某些程序可能会崩溃。如果这样的情况发生，
-您将会得到一份崩溃日志。您应当在提交程序漏洞时附上这份日志。
+> 说明：由于已移除 Gecko/Mono 自动下载，如需在前缀中使用 MSHTML/Gecko，请显式配置 `HKLM\Software\Wine\MSHTML\<ver>\GeckoPath`（或放置于受支持的本地目录）。
 
+## 运行时配置项
 
-## 获取更多信息
+| 环境变量 / 注册表键 | 取值与用途 |
+|---|---|
+| `WINE_UI_STYLE` / `HKCU\Software\Wine\UI\Style` | `win10`（默认，Windows 10 经典）或 `gnome`（Linux GNOME / Adwaita 浅色） |
+| `WINE_D2D_AA_MODE` / `HKCU\Software\Wine\Direct2D\AntialiasMode` | `shader`（默认）、`msaa`（4× MSAA）、`both` 或 `off`（也支持 `AppDefaults\<exe>\Direct2D`） |
+| `HKCU\Software\Wine\Drivers\Graphics` | 图形驱动顺序（`wayland`、`wayland,x11` 或 `x11`；默认 `mac,wayland,x11`） |
+| `HKCU\Software\Wine\Drivers\DisplayBackend` | `winecfg` 持久化的显示后端偏好（`wayland`、`auto` 或 `x11`） |
+| `OFFICE_UNDECORATED=1` | 裁剪 Office 窗口外围边框条（`dwmapi`） |
+| `HKLM\Software\Wine\MSHTML\<ver>\GeckoPath` | 显式本地 Wine Gecko 路径（无自动下载回退） |
 
-- **WWW**: 有关 Wine 的很多信息可以在 WineHQ 网站：https://www.winehq.org/
-	上面找到。包括：各类 Wine 相关的向导、应用程序数据库（AppDB）、
-	漏洞跟踪系统等等。这个网站可能是您最佳的起始之处。
+## 维护与上游变基
 
-- **FAQ**: Wine 常见问题位于 https://gitlab.winehq.org/wine/wine/-/wikis/FAQ
+- 上游仓库：`https://github.com/wine-mirror/wine.git`（基准标签：`wine-12.0-rc3`）
+- 分支仓库：`https://github.com/Jinhao0113/offix-wine.git`（分支：`office-2024`）
+- 查看相对上游提交：`git log --oneline wine-12.0-rc3..HEAD`
 
-- **维基**： Wine 维基位于 https://gitlab.winehq.org/wine/wine/-/wikis/
+## 上游 Wine、问题反馈与许可证
 
-- **Gitlab**: https://gitlab.winehq.org
+`offix-wine` 衍生自 **Wine**（<https://www.winehq.org/>），遵循 GNU LGPL-2.1-or-later 协议（见 [../LICENSE](../LICENSE) 与 [../COPYING.LIB](../COPYING.LIB)）。
 
-- **邮件列表**：
-	存在数个服务于 Wine 用户和开发者的邮件列表；
-	请查看 https://gitlab.winehq.org/wine/wine/-/wikis/Forums 以了解更多信息。
-
-- **Bugs**: 请向位于 https://bugs.winehq.org 的 Wine Bugzilla 提交 bug。
-	请在提交漏洞报告前先在 bugzilla 数据库中进行搜索，检查
-	先前是否已有类似的已知问题以避免重复，并跟踪这些问题的修复情况。
-
-- **IRC**: 您可以在 irc.libera.chat 的 `#WineHQ` 频道获取到在线帮助。
+- **请勿将 `offix-wine` 特有问题直接提交至上游 Wine Bugzilla**（除非已在未修改的上游 Wine 上复现）；分支问题请反馈至 <https://github.com/Jinhao0113/offix>。
+- 上游资源：[WineHQ](https://www.winehq.org/)、[Wine Wiki](https://gitlab.winehq.org/wine/wine/-/wikis/)、[Wine GitLab](https://gitlab.winehq.org/wine/wine)、[Bugzilla](https://bugs.winehq.org/)。
+- 上游作者与维护者信息保留在 [../AUTHORS](../AUTHORS) 与 [../MAINTAINERS](../MAINTAINERS)。
