@@ -139,6 +139,7 @@
 #include "commctrl.h"
 #include "comctl32.h"
 #include "shlwapi.h"
+#include "wine/modern_ui.h"
 
 #include "wine/debug.h"
 
@@ -1092,20 +1093,20 @@ static void prepaint_setup (const LISTVIEW_INFO *infoPtr, HDC hdc, const NMLVCUS
     backcolor = cd->clrTextBk;
     textcolor = cd->clrText;
 
-    /* apparently, for selected items, we have to override the returned values */
-    if (!SubItem)
+    /* Modern soft selection highlight for both main item and full-row subitems */
+    if (!SubItem || (infoPtr->dwLvExStyle & LVS_EX_FULLROWSELECT))
     {
         if (cd->nmcd.uItemState & CDIS_SELECTED)
         {
             if (infoPtr->bFocus)
             {
-                backcolor = comctl32_color.clrHighlight;
-                textcolor = comctl32_color.clrHighlightText;
+                backcolor = MUI_ACCENT_SOFT_HOVER;
+                textcolor = MUI_TEXT_PRIMARY;
             }
             else if (infoPtr->dwStyle & LVS_SHOWSELALWAYS)
             {
-                backcolor = comctl32_color.clr3dFace;
-                textcolor = comctl32_color.clrBtnText;
+                backcolor = RGB(230, 230, 230);
+                textcolor = MUI_TEXT_PRIMARY;
             }
         }
     }
@@ -1734,8 +1735,9 @@ static inline BOOL LISTVIEW_GetItemW(const LISTVIEW_INFO *infoPtr, LPLVITEMW lpL
 /* used to handle collapse main item column case */
 static inline BOOL LISTVIEW_DrawFocusRect(const LISTVIEW_INFO *infoPtr, HDC hdc)
 {
-    return (infoPtr->rcFocus.left < infoPtr->rcFocus.right) ?
-            DrawFocusRect(hdc, &infoPtr->rcFocus) : FALSE;
+    (void)infoPtr;
+    (void)hdc;
+    return FALSE;
 }
 
 /* Listview invalidation functions: use _only_ these functions to invalidate */

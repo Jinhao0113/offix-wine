@@ -389,9 +389,11 @@ static HICON set_window_icon( HWND hwnd, WPARAM type, HICON icon )
         ret = win->hIconSmall;
         if (ret && !icon && win->hIcon)
         {
-            win->hIconSmall2 = CopyImage( win->hIcon, IMAGE_ICON,
-                                          get_system_metrics( SM_CXSMICON ),
-                                          get_system_metrics( SM_CYSMICON ), 0 );
+            int sm_cx = get_system_metrics( SM_CXSMICON );
+            int sm_cy = get_system_metrics( SM_CYSMICON );
+            win->hIconSmall2 = CopyImage( win->hIcon, IMAGE_ICON, sm_cx, sm_cy, LR_COPYFROMRESOURCE );
+            if (!win->hIconSmall2)
+                win->hIconSmall2 = CopyImage( win->hIcon, IMAGE_ICON, sm_cx, sm_cy, 0 );
         }
         else if (icon && win->hIconSmall2)
         {
@@ -410,9 +412,11 @@ static HICON set_window_icon( HWND hwnd, WPARAM type, HICON icon )
         }
         if (icon && !win->hIconSmall)
         {
-            win->hIconSmall2 = CopyImage( icon, IMAGE_ICON,
-                                          get_system_metrics( SM_CXSMICON ),
-                                          get_system_metrics( SM_CYSMICON ), 0 );
+            int sm_cx = get_system_metrics( SM_CXSMICON );
+            int sm_cy = get_system_metrics( SM_CYSMICON );
+            win->hIconSmall2 = CopyImage( icon, IMAGE_ICON, sm_cx, sm_cy, LR_COPYFROMRESOURCE );
+            if (!win->hIconSmall2)
+                win->hIconSmall2 = CopyImage( icon, IMAGE_ICON, sm_cx, sm_cy, 0 );
         }
         win->hIcon = icon;
         break;
@@ -1096,53 +1100,201 @@ void get_sys_popup_pos( HWND hwnd, RECT *rect )
     }
 }
 
-/* Draw a window frame inside the given rectangle, and update the rectangle. */
-static void draw_nc_frame( HDC  hdc, RECT  *rect, BOOL  active, DWORD style, DWORD ex_style )
+/* Helper: fill a solid color rect using NtGdi */
+static void nc_fill_solid( HDC hdc, const RECT *r, COLORREF color )
+{
+    HBRUSH br = NtGdiCreateSolidBrush( color, 0 );
+    if (br)
+    {
+        fill_rect( hdc, r, br );
+        NtGdiDeleteObjectApp( br );
+    }
+}
+
+/* Helper: draw a 1px solid border inside rect and optionally shrink rect */
+static void nc_frame_1px( HDC hdc, RECT *r, COLORREF color, BOOL adjust )
+{
+    HBRUSH br = NtGdiCreateSolidBrush( color, 0 );
+    if (br && r->right > r->left && r->bottom > r->top)
+    {
+        HBRUSH prev = NtGdiSelectBrush( hdc, br );
+        int w = r->right - r->left;
+        int h = r->bottom - r->top;
+        NtGdiPatBlt( hdc, r->left, r->top, w, 1, PATCOPY );
+        NtGdiPatBlt( hdc, r->left, r->bottom - 1, w, 1, PATCOPY );
+        NtGdiPatBlt( hdc, r->left, r->top, 1, h, PATCOPY );
+        NtGdiPatBlt( hdc, r->right - 1, r->top, 1, h, PATCOPY );
+        NtGdiSelectBrush( hdc, prev );
+        NtGdiDeleteObjectApp( br );
+    }
+    if (adjust) InflateRect( r, -1, -1 );
+}
+
+/* Query active Wine UI desktop style: FALSE = Windows 10 Classic, TRUE = GNOME Adwaita */
+static BOOL nc_is_gnome_style( void )
+{
+    static int cached = -1;
+    static ULONGLONG last_tick = 0;
+    ULONGLONG now = NtGetTickCount();
+    const char *env;
+    HKEY hkey;
+
+    if (cached >= 0 && (now - last_tick) < 250)
+        return cached != 0;
+
+    env = getenv( "WINE_UI_STYLE" );
+    if (env && env[0])
+    {
+        cached = (!strcasecmp( env, "gnome" ) || !strcasecmp( env, "adwaita" ) || !strcasecmp( env, "gtk" )) ? 1 : 0;
+        last_tick = now;
+        return cached != 0;
+    }
+
+    cached = 0;
+    if ((hkey = reg_open_hkcu_key( "Software\\Wine\\UI" )))
+    {
+        char buf[128];
+        KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
+        ULONG sz = query_reg_ascii_value( hkey, "Style", info, sizeof(buf) );
+        if (sz >= sizeof(WCHAR) && (info->Type == REG_SZ || info->Type == REG_EXPAND_SZ))
+        {
+            const WCHAR *ws = (const WCHAR *)info->Data;
+            static const WCHAR gnomeW[] = {'g','n','o','m','e',0};
+            static const WCHAR adwaitaW[] = {'a','d','w','a','i','t','a',0};
+            if (!wcsnicmp( ws, gnomeW, 5 ) || !wcsnicmp( ws, adwaitaW, 7 ))
+                cached = 1;
+        }
+        NtClose( hkey );
+    }
+
+    last_tick = now;
+    return cached != 0;
+}
+
+static float nc_sqrtf( float x )
+{
+    union { float f; unsigned int u; } c;
+    float half;
+    if (x <= 0.0f) return 0.0f;
+    half = 0.5f * x;
+    c.f = x;
+    c.u = 0x5f3759dfu - (c.u >> 1);
+    c.f = c.f * (1.5f - half * c.f * c.f);
+    c.f = c.f * (1.5f - half * c.f * c.f);
+    return x * c.f;
+}
+
+static float nc_seg_dist( float px, float py, float ax, float ay, float bx, float by )
+{
+    float vx = bx - ax, vy = by - ay;
+    float wx = px - ax, wy = py - ay;
+    float vv = vx * vx + vy * vy;
+    float t = (vv > 1e-5f) ? ((wx * vx + wy * vy) / vv) : 0.0f;
+    float dx, dy;
+    if (t < 0.0f) t = 0.0f;
+    else if (t > 1.0f) t = 1.0f;
+    dx = wx - vx * t;
+    dy = wy - vy * t;
+    return nc_sqrtf( dx * dx + dy * dy );
+}
+
+/* Pick a crisp sans-serif UI font face (avoiding 12px SimSun 1-bit bitmap strikes) */
+static HFONT create_modern_nc_font( HDC hdc, const LOGFONTW *base_lf, BOOL gnome )
+{
+    static const WCHAR yahei_uiW[] = {'M','i','c','r','o','s','o','f','t',' ','Y','a','H','e','i',' ','U','I',0};
+    static const WCHAR yaheiW[]    = {'M','i','c','r','o','s','o','f','t',' ','Y','a','H','e','i',0};
+    static const WCHAR yahei_zhW[] = {0x5fae, 0x8f6f, 0x96c5, 0x9ed1, 0};
+    static const WCHAR noto_scW[]  = {'N','o','t','o',' ','S','a','n','s',' ','C','J','K',' ','S','C',0};
+    static const WCHAR segoe_uiW[] = {'S','e','g','o','e',' ','U','I',0};
+    static const WCHAR * const win10_list[] = { yahei_uiW, yaheiW, noto_scW, segoe_uiW };
+    static const WCHAR * const gnome_list[] = { noto_scW, yahei_uiW, yaheiW, segoe_uiW };
+    static WCHAR cached_win10[LF_FACESIZE];
+    static WCHAR cached_gnome[LF_FACESIZE];
+    WCHAR *cached_face = gnome ? cached_gnome : cached_win10;
+    const WCHAR * const *candidates = gnome ? gnome_list : win10_list;
+    LOGFONTW lf = *base_lf;
+
+    lf.lfQuality = ANTIALIASED_QUALITY;
+    /* Win10 titlebar uses clean regular weight (400); GNOME headerbar uses bold/semibold (600) */
+    lf.lfWeight = gnome ? 600 : FW_NORMAL;
+
+    if (!cached_face[0] && hdc)
+    {
+        UINT i;
+        for (i = 0; i < 4; i++)
+        {
+            LOGFONTW probe = lf;
+            HFONT hf, prev;
+            WCHAR actual[LF_FACESIZE] = {0};
+            lstrcpynW( probe.lfFaceName, candidates[i], LF_FACESIZE );
+            hf = NtGdiHfontCreate( &probe, sizeof(probe), 0, 0, NULL );
+            if (!hf) continue;
+            prev = NtGdiSelectFont( hdc, hf );
+            NtGdiGetTextFaceW( hdc, LF_FACESIZE, actual, FALSE );
+            NtGdiSelectFont( hdc, prev );
+            NtGdiDeleteObjectApp( hf );
+            if (actual[0] && (!wcsnicmp( actual, candidates[i], 8 ) ||
+                              !wcsicmp( actual, yahei_zhW )))
+            {
+                lstrcpynW( cached_face, candidates[i], LF_FACESIZE );
+                break;
+            }
+        }
+        if (!cached_face[0])
+            lstrcpynW( cached_face, base_lf->lfFaceName, LF_FACESIZE );
+    }
+
+    if (cached_face[0])
+        lstrcpynW( lf.lfFaceName, cached_face, LF_FACESIZE );
+    return NtGdiHfontCreate( &lf, sizeof(lf), 0, 0, NULL );
+}
+
+/* Draw window inner frame matching active desktop theme (Win10 pure white / GNOME #EBEBEB header flush) */
+static void draw_nc_frame( HDC hdc, RECT *rect, BOOL active, DWORD style, DWORD ex_style )
 {
     INT width, height;
+    BOOL gnome = nc_is_gnome_style();
+    COLORREF fill_col = gnome ? (active ? RGB(235, 235, 235) : RGB(242, 242, 242))
+                              : RGB(255, 255, 255);
 
     if (style & WS_THICKFRAME)
     {
         width  = get_system_metrics( SM_CXFRAME ) - get_system_metrics( SM_CXDLGFRAME );
         height = get_system_metrics( SM_CYFRAME ) - get_system_metrics( SM_CYDLGFRAME );
 
-        NtGdiSelectBrush( hdc, get_sys_color_brush( active ? COLOR_ACTIVEBORDER :
-                                                    COLOR_INACTIVEBORDER ));
-        /* Draw frame */
-        NtGdiPatBlt( hdc, rect->left, rect->top, rect->right - rect->left, height, PATCOPY );
-        NtGdiPatBlt( hdc, rect->left, rect->top, width, rect->bottom - rect->top, PATCOPY );
-        NtGdiPatBlt( hdc, rect->left, rect->bottom - 1, rect->right - rect->left, -height, PATCOPY );
-        NtGdiPatBlt( hdc, rect->right - 1, rect->top, -width, rect->bottom - rect->top, PATCOPY );
-
-        InflateRect( rect, -width, -height );
+        if (width > 0 && height > 0)
+        {
+            HBRUSH br = NtGdiCreateSolidBrush( fill_col, 0 );
+            HBRUSH prev = NtGdiSelectBrush( hdc, br );
+            NtGdiPatBlt( hdc, rect->left, rect->top, rect->right - rect->left, height, PATCOPY );
+            NtGdiPatBlt( hdc, rect->left, rect->top, width, rect->bottom - rect->top, PATCOPY );
+            NtGdiPatBlt( hdc, rect->left, rect->bottom - 1, rect->right - rect->left, -height, PATCOPY );
+            NtGdiPatBlt( hdc, rect->right - 1, rect->top, -width, rect->bottom - rect->top, PATCOPY );
+            NtGdiSelectBrush( hdc, prev );
+            NtGdiDeleteObjectApp( br );
+            InflateRect( rect, -width, -height );
+        }
     }
 
-    /* Now the other bit of the frame */
     if ((style & (WS_BORDER|WS_DLGFRAME)) || (ex_style & WS_EX_DLGMODALFRAME))
     {
-        DWORD color;
-
         width  = get_system_metrics( SM_CXDLGFRAME ) - get_system_metrics( SM_CXEDGE );
         height = get_system_metrics( SM_CYDLGFRAME ) - get_system_metrics( SM_CYEDGE );
-        /* This should give a value of 1 that should also work for a border */
 
-        if (ex_style & (WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE)) color = COLOR_3DFACE;
-        else if (ex_style & WS_EX_STATICEDGE) color = COLOR_WINDOWFRAME;
-        else if (style & (WS_DLGFRAME|WS_THICKFRAME)) color = COLOR_3DFACE;
-        else color = COLOR_WINDOWFRAME;
-        NtGdiSelectBrush( hdc, get_sys_color_brush( color ));
-
-        /* Draw frame */
-        NtGdiPatBlt( hdc, rect->left, rect->top,
-                     rect->right - rect->left, height, PATCOPY );
-        NtGdiPatBlt( hdc, rect->left, rect->top,
-                     width, rect->bottom - rect->top, PATCOPY );
-        NtGdiPatBlt( hdc, rect->left, rect->bottom - 1,
-                     rect->right - rect->left, -height, PATCOPY );
-        NtGdiPatBlt( hdc, rect->right - 1, rect->top,
-                     -width, rect->bottom - rect->top, PATCOPY );
-
-        InflateRect( rect, -width, -height );
+        if (width > 0 && height > 0)
+        {
+            COLORREF c = ((style & (WS_DLGFRAME | WS_THICKFRAME)) || (ex_style & WS_EX_DLGMODALFRAME))
+                         ? fill_col : (gnome ? RGB(190, 190, 190) : (active ? RGB(112, 112, 112) : RGB(170, 170, 170)));
+            HBRUSH br = NtGdiCreateSolidBrush( c, 0 );
+            HBRUSH prev = NtGdiSelectBrush( hdc, br );
+            NtGdiPatBlt( hdc, rect->left, rect->top, rect->right - rect->left, height, PATCOPY );
+            NtGdiPatBlt( hdc, rect->left, rect->top, width, rect->bottom - rect->top, PATCOPY );
+            NtGdiPatBlt( hdc, rect->left, rect->bottom - 1, rect->right - rect->left, -height, PATCOPY );
+            NtGdiPatBlt( hdc, rect->right - 1, rect->top, -width, rect->bottom - rect->top, PATCOPY );
+            NtGdiSelectBrush( hdc, prev );
+            NtGdiDeleteObjectApp( br );
+            InflateRect( rect, -width, -height );
+        }
     }
 }
 
@@ -1167,55 +1319,16 @@ static HICON get_nc_icon_for_window( HWND hwnd )
     return icon;
 }
 
-/* Draws the bar part (ie the big rectangle) of the caption */
+/* Draws the bar part (Win10 white titlebar or GNOME #EBEBEB headerbar) of the caption */
 static void draw_caption_bar( HDC hdc, const RECT *rect, DWORD style, BOOL active, BOOL gradient )
 {
-    if (gradient)
-    {
-        TRIVERTEX vertices[4];
-        DWORD left, right;
-        int buttons_size = get_system_metrics( SM_CYCAPTION ) - 1;
-
-        static GRADIENT_RECT mesh[] = {{0, 1}, {1, 2}, {2, 3}};
-
-        left  = get_sys_color( active ? COLOR_ACTIVECAPTION : COLOR_INACTIVECAPTION );
-        right = get_sys_color( active ? COLOR_GRADIENTACTIVECAPTION : COLOR_GRADIENTINACTIVECAPTION );
-        vertices[0].Red   = vertices[1].Red   = GetRValue( left ) << 8;
-        vertices[0].Green = vertices[1].Green = GetGValue( left ) << 8;
-        vertices[0].Blue  = vertices[1].Blue  = GetBValue( left ) << 8;
-        vertices[0].Alpha = vertices[1].Alpha = 0xff00;
-        vertices[2].Red   = vertices[3].Red   = GetRValue( right ) << 8;
-        vertices[2].Green = vertices[3].Green = GetGValue( right ) << 8;
-        vertices[2].Blue  = vertices[3].Blue  = GetBValue( right ) << 8;
-        vertices[2].Alpha = vertices[3].Alpha = 0xff00;
-
-        if ((style & WS_SYSMENU) && ((style & WS_MAXIMIZEBOX) || (style & WS_MINIMIZEBOX)))
-            buttons_size += 2 * (get_system_metrics( SM_CXSIZE ) + 1);
-
-        /* area behind icon; solid filled with left color */
-        vertices[0].x = rect->left;
-        vertices[0].y = rect->top;
-        if (style & WS_SYSMENU)
-            vertices[1].x = min( rect->left + get_system_metrics( SM_CXSMICON ), rect->right );
-        else
-            vertices[1].x = vertices[0].x;
-        vertices[1].y = rect->bottom;
-
-        /* area behind text; gradient */
-        vertices[2].x = max( vertices[1].x, rect->right - buttons_size );
-        vertices[2].y = rect->top;
-
-        /* area behind buttons; solid filled with right color */
-        vertices[3].x = rect->right;
-        vertices[3].y = rect->bottom;
-
-        NtGdiGradientFill( hdc, vertices, 4, mesh, 3, GRADIENT_FILL_RECT_H );
-    }
+    BOOL gnome = nc_is_gnome_style();
+    (void)style;
+    (void)gradient;
+    if (gnome)
+        nc_fill_solid( hdc, rect, active ? RGB(235, 235, 235) : RGB(242, 242, 242) );
     else
-    {
-        DWORD color = active ? COLOR_ACTIVECAPTION : COLOR_INACTIVECAPTION;
-        fill_rect( hdc, rect, get_sys_color_brush( color ));
-    }
+        nc_fill_solid( hdc, rect, RGB(255, 255, 255) );
 }
 
 /* Draw the system icon */
@@ -1302,20 +1415,23 @@ static BOOL draw_push_button( HDC dc, RECT *r, UINT flags )
             draw_rect_edge( dc, &rect, edge, BF_MONO|BF_RECT|BF_ADJUST, 1 );
         else
             draw_rect_edge( dc, &rect, edge, (flags & DFCS_FLAT)|BF_RECT|BF_SOFT|BF_ADJUST, 1 );
-        if (!(flags & DFCS_TRANSPARENT)) draw_checked_rect( dc, &rect );
+        (void)draw_push_button;
+    if (!(flags & DFCS_TRANSPARENT)) draw_checked_rect( dc, &rect );
     }
     else
     {
         if (flags & DFCS_MONO)
         {
             draw_rect_edge( dc, &rect, edge, BF_MONO|BF_RECT|BF_ADJUST, 1 );
-            if (!(flags & DFCS_TRANSPARENT))
+            (void)draw_push_button;
+    if (!(flags & DFCS_TRANSPARENT))
                 fill_rect( dc, &rect, get_sys_color_brush( COLOR_BTNFACE ));
         }
         else
         {
             UINT edge_flags = BF_RECT | BF_SOFT | (flags & DFCS_FLAT);
-            if (!(flags & DFCS_TRANSPARENT)) edge_flags |= BF_MIDDLE;
+            (void)draw_push_button;
+    if (!(flags & DFCS_TRANSPARENT)) edge_flags |= BF_MIDDLE;
             draw_rect_edge( dc, r, edge, edge_flags, 1 );
         }
     }
@@ -1327,60 +1443,126 @@ static BOOL draw_push_button( HDC dc, RECT *r, UINT flags )
 
 static BOOL draw_frame_caption( HDC dc, RECT *r, UINT flags )
 {
-    RECT rect;
-    int small_diam = make_square_rect( r, &rect ) - 2;
-    HFONT prev_font, font;
-    int color_idx = flags & DFCS_INACTIVE ? COLOR_BTNSHADOW : COLOR_BTNTEXT;
-    int xc = (rect.left + rect.right) / 2;
-    int yc = (rect.top + rect.bottom) / 2;
-    LOGFONTW lf = { 0 };
-    WCHAR str[] = {0, 0};
-    DWORD prev_align, prev_bk;
-    COLORREF prev_color;
-    SIZE size;
+    BOOL gnome = nc_is_gnome_style();
+    BOOL is_close = ((flags & 0xf) == DFCS_CAPTIONCLOSE);
+    BOOL pushed = (flags & DFCS_PUSHED) != 0;
+    BOOL inactive = (flags & DFCS_INACTIVE) != 0;
+    int bw = r->right - r->left;
+    int bh = r->bottom - r->top;
+    UINT kind = (flags & 0xf);
 
-    static const WCHAR marlettW[] = {'M','a','r','l','e','t','t',0};
+    (void)draw_push_button;
 
-    draw_push_button( dc, r, flags & 0xff00 );
-
-    switch (flags & 0xf)
+    if (kind != DFCS_CAPTIONCLOSE && kind != DFCS_CAPTIONMIN &&
+        kind != DFCS_CAPTIONMAX && kind != DFCS_CAPTIONRESTORE &&
+        kind != DFCS_CAPTIONHELP)
     {
-    case DFCS_CAPTIONCLOSE:    str[0] = 0x72; break;
-    case DFCS_CAPTIONHELP:     str[0] = 0x73; break;
-    case DFCS_CAPTIONMIN:      str[0] = 0x30; break;
-    case DFCS_CAPTIONMAX:      str[0] = 0x31; break;
-    case DFCS_CAPTIONRESTORE:  str[0] = 0x32; break;
-    default:
         WARN( "Invalid caption; flags=0x%04x\n", flags );
         return FALSE;
     }
 
-    lf.lfHeight = -small_diam;
-    lf.lfWeight = FW_NORMAL;
-    lf.lfCharSet = SYMBOL_CHARSET;
-    lf.lfPitchAndFamily = FIXED_PITCH | FF_DONTCARE;
-    memcpy( lf.lfFaceName, marlettW, sizeof(marlettW) );
-    font = NtGdiHfontCreate( &lf, sizeof(lf), 0, 0, NULL );
-    NtGdiGetAndSetDCDword( dc, NtGdiSetTextAlign, TA_TOP | TA_LEFT, &prev_align );
-    NtGdiGetAndSetDCDword( dc, NtGdiSetBkMode, TRANSPARENT, &prev_bk );
-    NtGdiGetDCDword( dc, NtGdiGetTextColor, &prev_color );
-    prev_font = NtGdiSelectFont( dc, font );
-    NtGdiGetTextExtentExW( dc, str, 1, 0, NULL, NULL, &size, 0 );
-
-    if (flags & DFCS_INACTIVE)
+    if (bw > 2 && bh > 2 && bw <= 64 && bh <= 64 && !(flags & DFCS_TRANSPARENT))
     {
-        NtGdiGetAndSetDCDword( dc, NtGdiSetTextColor, get_sys_color(COLOR_BTNHIGHLIGHT), NULL );
-        NtGdiExtTextOutW( dc, xc-size.cx/2+1, yc-size.cy/2+1, 0, NULL, str, 1, NULL, 0 );
+        DWORD bits[64 * 64];
+        BITMAPINFO bmi;
+        COLORREF sampled = NtGdiGetPixel( dc, r->left, r->top );
+        COLORREF hdr_bg = gnome ? ((sampled != CLR_INVALID) ? sampled : RGB(235, 235, 235))
+                                : (pushed ? (is_close ? RGB(232, 17, 35) : RGB(229, 229, 229)) : RGB(255, 255, 255));
+        COLORREF disc_col = pushed ? RGB(196, 196, 196) : (inactive ? RGB(225, 225, 225) : RGB(214, 214, 214));
+        COLORREF fg_col;
+        float cx = 0.5f * (float)bw;
+        float cy = 0.5f * (float)bh;
+        float s = (float)(bw < bh ? bw : bh);
+        float disc_r = 0.44f * s;
+        float arm = gnome ? (s * 0.165f) : (s * 0.225f);
+        float sw  = gnome ? 0.72f : 0.55f;
+        int x, y;
+
+        if (arm < 2.5f) arm = 2.5f;
+        if (gnome)
+            fg_col = inactive ? RGB(148, 148, 152) : RGB(46, 46, 50);
+        else
+            fg_col = inactive ? RGB(160, 160, 160) : ((pushed && is_close) ? RGB(255, 255, 255) : RGB(0, 0, 0));
+
+        for (y = 0; y < bh; y++)
+        {
+            float py = (float)y + 0.5f;
+            for (x = 0; x < bw; x++)
+            {
+                float px = (float)x + 0.5f;
+                float rr = (float)GetRValue( hdr_bg );
+                float gg = (float)GetGValue( hdr_bg );
+                float bb = (float)GetBValue( hdr_bg );
+                float g_cov = 0.0f;
+
+                if (gnome)
+                {
+                    float dd = nc_sqrtf( (px - cx) * (px - cx) + (py - cy) * (py - cy) ) - disc_r;
+                    float dc_cov = 0.5f - dd;
+                    if (dc_cov > 0.0f)
+                    {
+                        if (dc_cov > 1.0f) dc_cov = 1.0f;
+                        rr += ((float)GetRValue( disc_col ) - rr) * dc_cov;
+                        gg += ((float)GetGValue( disc_col ) - gg) * dc_cov;
+                        bb += ((float)GetBValue( disc_col ) - bb) * dc_cov;
+                    }
+                }
+
+                if (kind == DFCS_CAPTIONCLOSE)
+                {
+                    float d1 = nc_seg_dist( px, py, cx - arm, cy - arm, cx + arm, cy + arm ) - sw;
+                    float d2 = nc_seg_dist( px, py, cx + arm, cy - arm, cx - arm, cy + arm ) - sw;
+                    float d = d1 < d2 ? d1 : d2;
+                    g_cov = 0.5f - d;
+                }
+                else if (kind == DFCS_CAPTIONMIN)
+                {
+                    float my = gnome ? (cy + arm * 0.45f) : cy;
+                    float d = nc_seg_dist( px, py, cx - arm, my, cx + arm, my ) - sw;
+                    g_cov = 0.5f - d;
+                }
+                else if (kind == DFCS_CAPTIONMAX || kind == DFCS_CAPTIONRESTORE)
+                {
+                    int x0 = (int)(cx - arm + 0.5f), x1 = (int)(cx + arm + 0.5f);
+                    int y0 = (int)(cy - arm + 0.5f), y1 = (int)(cy + arm + 0.5f);
+                    if (x >= x0 && x <= x1 && y >= y0 && y <= y1 &&
+                        (x == x0 || x == x1 || y == y0 || y == y1))
+                        g_cov = 1.0f;
+                }
+                else if (kind == DFCS_CAPTIONHELP)
+                {
+                    float d = nc_seg_dist( px, py, cx, cy - arm * 0.7f, cx, cy + arm * 0.15f ) - sw;
+                    float ddot = nc_sqrtf( (px - cx) * (px - cx) + (py - (cy + arm * 0.75f)) * (py - (cy + arm * 0.75f)) ) - sw * 1.1f;
+                    if (ddot < d) d = ddot;
+                    g_cov = 0.5f - d;
+                }
+
+                if (g_cov > 0.0f)
+                {
+                    if (g_cov > 1.0f) g_cov = 1.0f;
+                    rr += ((float)GetRValue( fg_col ) - rr) * g_cov;
+                    gg += ((float)GetGValue( fg_col ) - gg) * g_cov;
+                    bb += ((float)GetBValue( fg_col ) - bb) * g_cov;
+                }
+
+                bits[y * bw + x] = (((DWORD)(rr + 0.5f) & 0xff) << 16) |
+                                   (((DWORD)(gg + 0.5f) & 0xff) << 8)  |
+                                   ((DWORD)(bb + 0.5f) & 0xff);
+            }
+        }
+
+        memset( &bmi, 0, sizeof(bmi) );
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = bw;
+        bmi.bmiHeader.biHeight = -bh;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        NtGdiSetDIBitsToDeviceInternal( dc, r->left, r->top, bw, bh, 0, 0, 0, bh,
+                                        bits, &bmi, DIB_RGB_COLORS, 0, 0, FALSE, NULL );
     }
-    NtGdiGetAndSetDCDword( dc, NtGdiSetTextColor, get_sys_color( color_idx ), NULL );
-    NtGdiExtTextOutW( dc, xc-size.cx/2, yc-size.cy/2, 0, NULL, str, 1, NULL, 0 );
 
-    NtGdiSelectFont(dc, prev_font);
-    NtGdiGetAndSetDCDword( dc, NtGdiSetTextColor, prev_color, NULL );
-    NtGdiGetAndSetDCDword( dc, NtGdiSetTextAlign, prev_align, NULL );
-    NtGdiGetAndSetDCDword( dc, NtGdiSetBkMode, prev_bk, NULL );
-    NtGdiDeleteObjectApp( font );
-
+    if (flags & DFCS_ADJUSTRECT) InflateRect( r, -2, -2 );
     return TRUE;
 }
 
@@ -1559,39 +1741,40 @@ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
                              DWORD  ex_style, BOOL active )
 {
     RECT  r = *rect;
+    RECT  full_r = *rect;
     WCHAR buffer[256];
-    HPEN prev_pen;
+    HPEN div_pen, prev_pen;
     HMENU sys_menu;
     BOOL gradient = FALSE;
-    UINT pen_color = COLOR_3DFACE;
+    BOOL gnome = nc_is_gnome_style();
     int len;
 
-    if ((ex_style & (WS_EX_STATICEDGE|WS_EX_CLIENTEDGE|WS_EX_DLGMODALFRAME)) == WS_EX_STATICEDGE)
-        pen_color = COLOR_WINDOWFRAME;
-    prev_pen = NtGdiSelectPen( hdc, get_sys_color_pen( pen_color ));
+    div_pen = NtGdiCreatePen( PS_SOLID, 1, gnome ? RGB(212, 212, 212) : RGB(229, 229, 229), 0 );
+    prev_pen = NtGdiSelectPen( hdc, div_pen );
     NtGdiMoveTo( hdc, r.left, r.bottom - 1, NULL );
     NtGdiLineTo( hdc, r.right, r.bottom - 1 );
     NtGdiSelectPen( hdc, prev_pen );
+    NtGdiDeleteObjectApp( div_pen );
     r.bottom--;
+    full_r.bottom = r.bottom;
 
     NtUserSystemParametersInfo( SPI_GETGRADIENTCAPTIONS, 0, &gradient, 0 );
     draw_caption_bar( hdc, &r, style, active, gradient );
 
-    if ((style & WS_SYSMENU) && !(ex_style & WS_EX_TOOLWINDOW))
+    /* Win10 shows top-left small system icon; GNOME headerbar keeps left clean for centered title */
+    if (!gnome && (style & WS_SYSMENU) && !(ex_style & WS_EX_TOOLWINDOW))
     {
         if (draw_nc_sys_button( hwnd, hdc, FALSE ))
-            r.left += get_system_metrics( SM_CXSMICON ) + 2;
+            r.left += get_system_metrics( SM_CXSMICON ) + 6;
     }
 
     if (style & WS_SYSMENU)
     {
         UINT state;
 
-        /* Go get the sysmenu */
         sys_menu = NtUserGetSystemMenu( hwnd, FALSE );
         state = get_menu_state( sys_menu, SC_CLOSE, MF_BYCOMMAND );
 
-        /* Draw a grayed close button if disabled or if SC_CLOSE is not there */
         draw_close_button( hwnd, hdc, FALSE,
                            (state & (MF_DISABLED | MF_GRAYED)) || (state == 0xFFFFFFFF) );
         r.right -= get_system_metrics( SM_CYCAPTION ) - 1;
@@ -1613,19 +1796,37 @@ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
         HFONT hFont, hOldFont;
         nclm.cbSize = sizeof(nclm);
         NtUserSystemParametersInfo( SPI_GETNONCLIENTMETRICS, 0, &nclm, 0 );
-        if (ex_style & WS_EX_TOOLWINDOW)
-            hFont = NtGdiHfontCreate( &nclm.lfSmCaptionFont, sizeof(nclm.lfSmCaptionFont), 0, 0, NULL );
-        else
-            hFont = NtGdiHfontCreate( &nclm.lfCaptionFont, sizeof(nclm.lfCaptionFont), 0, 0, NULL );
+        hFont = create_modern_nc_font( hdc, (ex_style & WS_EX_TOOLWINDOW) ?
+                                       &nclm.lfSmCaptionFont : &nclm.lfCaptionFont, gnome );
         hOldFont = NtGdiSelectFont( hdc, hFont );
-        if (active)
-            NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor, get_sys_color( COLOR_CAPTIONTEXT ), NULL );
+        if (gnome)
+        {
+            /* GNOME Adwaita centered bold headerbar title */
+            int right_pad = full_r.right - r.right + 8;
+            RECT center_r = full_r;
+            center_r.left  += right_pad;
+            center_r.right -= right_pad;
+            if (center_r.right <= center_r.left + 40)
+            {
+                center_r.left = full_r.left + 10;
+                center_r.right = r.right - 6;
+            }
+            NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor,
+                                   active ? RGB(46, 46, 50) : RGB(138, 138, 142), NULL );
+            NtGdiGetAndSetDCDword( hdc, NtGdiSetBkMode, TRANSPARENT, NULL );
+            DrawTextW( hdc, buffer, -1, &center_r,
+                       DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_CENTER | DT_END_ELLIPSIS );
+        }
         else
-            NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor, get_sys_color( COLOR_INACTIVECAPTIONTEXT ), NULL );
-        NtGdiGetAndSetDCDword( hdc, NtGdiSetBkMode, TRANSPARENT, NULL );
-        r.left += 2;
-        DrawTextW( hdc, buffer, -1, &r,
-                     DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_LEFT );
+        {
+            /* Windows 10 left-aligned regular-weight black title */
+            NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor,
+                                   active ? RGB(0, 0, 0) : RGB(153, 153, 153), NULL );
+            NtGdiGetAndSetDCDword( hdc, NtGdiSetBkMode, TRANSPARENT, NULL );
+            r.left += 6;
+            DrawTextW( hdc, buffer, -1, &r,
+                       DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_LEFT | DT_END_ELLIPSIS );
+        }
         NtGdiDeleteObjectApp( NtGdiSelectFont( hdc, hOldFont ));
     }
 }
@@ -1769,9 +1970,20 @@ static void nc_paint( HWND hwnd, HRGN clip )
     NtGdiSelectPen( hdc, get_sys_color_pen( COLOR_WINDOWFRAME ));
 
     if (has_static_outer_frame( ex_style ))
-        draw_rect_edge( hdc, &rect, BDR_SUNKENOUTER, BF_RECT | BF_ADJUST, 1 );
+        nc_frame_1px( hdc, &rect, nc_is_gnome_style() ? RGB(194, 194, 198) : RGB(130, 135, 144), TRUE );
     else if (has_big_frame( style, ex_style ))
-        draw_rect_edge( hdc, &rect, EDGE_RAISED, BF_RECT | BF_ADJUST, 1 );
+    {
+        if (nc_is_gnome_style())
+        {
+            nc_frame_1px( hdc, &rect, active ? RGB(184, 184, 188) : RGB(206, 206, 210), TRUE );
+            nc_frame_1px( hdc, &rect, active ? RGB(235, 235, 235) : RGB(242, 242, 242), TRUE );
+        }
+        else
+        {
+            nc_frame_1px( hdc, &rect, active ? RGB(112, 112, 112) : RGB(170, 170, 170), TRUE );
+            nc_frame_1px( hdc, &rect, RGB(255, 255, 255), TRUE );
+        }
+    }
 
     draw_nc_frame( hdc, &rect, active, style, ex_style );
 
@@ -1809,7 +2021,10 @@ static void nc_paint( HWND hwnd, HRGN clip )
     TRACE( "rect after menu %s\n", wine_dbgstr_rect( &rect ));
 
     if (ex_style & WS_EX_CLIENTEDGE)
-        draw_rect_edge( hdc, &rect, EDGE_SUNKEN, BF_RECT | BF_ADJUST, 1 );
+    {
+        nc_frame_1px( hdc, &rect, nc_is_gnome_style() ? RGB(196, 196, 200) : RGB(130, 135, 144), TRUE );
+        nc_frame_1px( hdc, &rect, RGB(255, 255, 255), TRUE );
+    }
 
     /* Draw the scroll-bars */
     draw_nc_scrollbar( hwnd, hdc, style & WS_HSCROLL, style & WS_VSCROLL );

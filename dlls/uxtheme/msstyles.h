@@ -123,4 +123,14 @@ BOOL UXINI_FindSection(PUXINI_FILE uf, LPCWSTR lpName);
 LPCWSTR UXINI_GetNextValue(PUXINI_FILE uf, DWORD *dwNameLen, LPCWSTR *lpValue, DWORD *dwValueLen);
 BOOL UXINI_FindValue(PUXINI_FILE uf, LPCWSTR lpName, LPCWSTR *lpValue, DWORD *dwValueLen);
 
+static inline BOOL MSSTYLES_IsModernBuiltinTheme(PTHEME_CLASS tc)
+{
+    const WCHAR *p;
+    if (!tc || !tc->tf || !tc->tf->szThemeFile[0]) return FALSE;
+    p = wcsrchr(tc->tf->szThemeFile, '\\');
+    if (!p) p = wcsrchr(tc->tf->szThemeFile, '/');
+    p = p ? p + 1 : tc->tf->szThemeFile;
+    return !wcsicmp(p, L"aero.msstyles");
+}
+
 #endif

@@ -43,6 +43,7 @@
 #include "pidl.h"
 #include "shell32_main.h"
 #include "shresdef.h"
+#include "wine/modern_ui.h"
 #include "initguid.h"
 #include "shfldr.h"
 
@@ -891,6 +892,10 @@ static void add_authors( HWND list )
 /*************************************************************************
  * AboutDlgProc            (internal)
  */
+static HFONT about_title_font;
+static HBRUSH about_br_card;
+static HBRUSH about_br_footer;
+
 static INT_PTR CALLBACK AboutDlgProc( HWND hWnd, UINT msg, WPARAM wParam,
                                       LPARAM lParam )
 {
@@ -905,9 +910,18 @@ static INT_PTR CALLBACK AboutDlgProc( HWND hWnd, UINT msg, WPARAM wParam,
             ABOUT_INFO *info = (ABOUT_INFO *)lParam;
             WCHAR template[512], buffer[512], version[64];
             const char *(CDECL *wine_get_build_id)(void);
+            int dpi = GetDpiForWindow( hWnd );
+
+            about_title_font = mui_create_font( dpi, 115, 600 );
+            about_br_card = CreateSolidBrush( MUI_SURFACE_CARD );
+            about_br_footer = CreateSolidBrush( MUI_SURFACE_APP );
 
             if (info)
             {
+                mui_apply_font_tree( hWnd, info->hFont );
+                if (about_title_font)
+                    SendDlgItemMessageW( hWnd, IDC_ABOUT_STATIC_TEXT1, WM_SETFONT, (WPARAM)about_title_font, FALSE );
+
                 wine_get_build_id = (void *)GetProcAddress( GetModuleHandleA("ntdll.dll"),
                                                             "wine_get_build_id");
                 SendDlgItemMessageW(hWnd, stc1, STM_SETICON,(WPARAM)info->hIcon, 0);
@@ -930,17 +944,62 @@ static INT_PTR CALLBACK AboutDlgProc( HWND hWnd, UINT msg, WPARAM wParam,
                 add_authors( hWndCtl );
                 SendMessageW( hWndCtl, WM_SETREDRAW, 1, 0 );
             }
+            SendMessageW( hWnd, DM_SETDEFID, IDOK, 0 );
+            SendDlgItemMessageW( hWnd, IDC_ABOUT_LICENSE, BM_SETSTYLE, BS_PUSHBUTTON, TRUE );
+            SetFocus( GetDlgItem( hWnd, IDOK ) );
         }
-        return 1;
+        return 0;
+
+    case WM_ERASEBKGND:
+        {
+            HDC hdc = (HDC)wParam;
+            RECT rc, top_rc, bot_rc, btn_rc;
+            HPEN pen, oldp;
+            GetClientRect( hWnd, &rc );
+            GetWindowRect( GetDlgItem( hWnd, IDOK ), &btn_rc );
+            MapWindowPoints( 0, hWnd, (POINT *)&btn_rc, 2 );
+            top_rc = rc;
+            top_rc.bottom = max( 0, btn_rc.top - mui_scale( 10, GetDpiForWindow( hWnd ) ) );
+            bot_rc = rc;
+            bot_rc.top = top_rc.bottom;
+            FillRect( hdc, &top_rc, about_br_card ? about_br_card : GetStockObject(WHITE_BRUSH) );
+            FillRect( hdc, &bot_rc, about_br_footer ? about_br_footer : GetSysColorBrush(COLOR_BTNFACE) );
+            pen = CreatePen( PS_SOLID, 1, MUI_BORDER_SUBTLE );
+            oldp = SelectObject( hdc, pen );
+            MoveToEx( hdc, rc.left, bot_rc.top, NULL );
+            LineTo( hdc, rc.right, bot_rc.top );
+            SelectObject( hdc, oldp );
+            DeleteObject( pen );
+            SetWindowLongPtrW( hWnd, DWLP_MSGRESULT, 1 );
+            return TRUE;
+        }
+
+    case WM_CTLCOLORSTATIC:
+        SetTextColor( (HDC)wParam, GetDlgCtrlID((HWND)lParam) == IDC_ABOUT_STATIC_TEXT1 ?
+                                   MUI_TEXT_PRIMARY : MUI_TEXT_SECONDARY );
+        SetBkColor( (HDC)wParam, MUI_SURFACE_CARD );
+        SetBkMode( (HDC)wParam, TRANSPARENT );
+        return (INT_PTR)(about_br_card ? about_br_card : GetStockObject(WHITE_BRUSH));
+
+    case WM_CTLCOLORBTN:
+        SetBkColor( (HDC)wParam, MUI_SURFACE_APP );
+        return (INT_PTR)(about_br_footer ? about_br_footer : GetSysColorBrush(COLOR_BTNFACE));
 
     case WM_PAINT:
         {
             PAINTSTRUCT ps;
             HDC hDC = BeginPaint( hWnd, &ps );
-            paint_dropline( hDC, hWnd );
+            (void)paint_dropline;
+            (void)hDC;
             EndPaint( hWnd, &ps );
         }
-    break;
+        break;
+
+    case WM_DESTROY:
+        if (about_title_font) { DeleteObject( about_title_font ); about_title_font = NULL; }
+        if (about_br_card) { DeleteObject( about_br_card ); about_br_card = NULL; }
+        if (about_br_footer) { DeleteObject( about_br_footer ); about_br_footer = NULL; }
+        break;
 
     case WM_COMMAND:
         if (wParam == IDOK || wParam == IDCANCEL)
@@ -1011,7 +1070,6 @@ BOOL WINAPI ShellAboutW( HWND hWnd, LPCWSTR szApp, LPCWSTR szOtherStuff,
                              HICON hIcon )
 {
     ABOUT_INFO info;
-    LOGFONTW logFont;
     BOOL bRet;
 
     TRACE("\n");
@@ -1021,8 +1079,7 @@ BOOL WINAPI ShellAboutW( HWND hWnd, LPCWSTR szApp, LPCWSTR szOtherStuff,
     info.szOtherStuff = szOtherStuff;
     info.hIcon        = hIcon;
 
-    SystemParametersInfoW( SPI_GETICONTITLELOGFONT, 0, &logFont, 0 );
-    info.hFont = CreateFontIndirectW( &logFont );
+    info.hFont = mui_create_font( hWnd ? GetDpiForWindow( hWnd ) : 96, 95, FW_NORMAL );
 
     bRet = DialogBoxParamW( shell32_hInstance, L"SHELL_ABOUT_MSGBOX", hWnd, AboutDlgProc, (LPARAM)&info );
     DeleteObject(info.hFont);

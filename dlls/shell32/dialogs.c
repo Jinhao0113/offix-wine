@@ -34,6 +34,7 @@
 #include "shlobj.h"
 #include "shell32_main.h"
 #include "shresdef.h"
+#include "wine/modern_ui.h"
 
 /* RunFileDlg flags */
 #define RFF_NOBROWSE        0x01
@@ -64,6 +65,10 @@ typedef struct
 	LPCWSTR lpstrTitle ;
 	LPCWSTR lpstrDescription ;
 	UINT uFlags ;
+	BOOL use_app_badge ;
+	HFONT hFont ;
+	HBRUSH br_card ;
+	HBRUSH br_footer ;
     } RUNFILEDLGPARAMS ;
 
 typedef BOOL (WINAPI * LPFNOFN) (OPENFILENAMEW *) ;
@@ -110,6 +115,7 @@ static void RunFileDlgW(
     LPVOID template;
     TRACE("\n");
 
+    memset(&rfdp, 0, sizeof(rfdp));
     rfdp.hwndOwner        = hwndOwner;
     rfdp.hIcon            = hIcon;
     rfdp.lpstrDirectory   = lpstrDirectory;
@@ -189,8 +195,14 @@ static INT_PTR CALLBACK RunDlgProc (HWND hwnd, UINT message, WPARAM wParam, LPAR
     switch (message)
         {
         case WM_INITDIALOG :
+        {
+            int dpi = GetDpiForWindow(hwnd);
             prfdp = (RUNFILEDLGPARAMS *)lParam ;
             SetWindowLongPtrW(hwnd, DWLP_USER, (LONG_PTR)prfdp);
+            prfdp->hFont = mui_create_font(dpi, 95, FW_NORMAL);
+            prfdp->br_card = CreateSolidBrush(MUI_SURFACE_CARD);
+            prfdp->br_footer = CreateSolidBrush(MUI_SURFACE_APP);
+            mui_apply_font_tree(hwnd, prfdp->hFont);
 
             if (prfdp->lpstrTitle)
                 SetWindowTextW(hwnd, prfdp->lpstrTitle);
@@ -208,14 +220,91 @@ static INT_PTR CALLBACK RunDlgProc (HWND hwnd, UINT message, WPARAM wParam, LPAR
                 FIXME("RFF_CALCDIRECTORY not supported\n");
 
             if (prfdp->hIcon == NULL)
-                prfdp->hIcon = LoadIconW(NULL, (LPCWSTR)IDI_WINLOGO);
-            SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)prfdp->hIcon);
-            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)prfdp->hIcon);
-            SendMessageW(GetDlgItem(hwnd, IDC_RUNDLG_ICON), STM_SETICON, (WPARAM)prfdp->hIcon, 0);
+            {
+                prfdp->use_app_badge = TRUE;
+                ShowWindow(GetDlgItem(hwnd, IDC_RUNDLG_ICON), SW_HIDE);
+            }
+            else
+            {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)prfdp->hIcon);
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)prfdp->hIcon);
+                SendMessageW(GetDlgItem(hwnd, IDC_RUNDLG_ICON), STM_SETICON, (WPARAM)prfdp->hIcon, 0);
+            }
 
             FillList (GetDlgItem (hwnd, IDC_RUNDLG_EDITPATH), NULL, (prfdp->uFlags & RFF_NODEFAULT) == 0) ;
             SetFocus (GetDlgItem (hwnd, IDC_RUNDLG_EDITPATH)) ;
-            return TRUE ;
+            return FALSE ;
+        }
+
+        case WM_ERASEBKGND :
+            if (prfdp)
+            {
+                HDC hdc = (HDC)wParam;
+                RECT rc, top_rc, bot_rc, btn_rc;
+                int dpi = GetDpiForWindow(hwnd);
+                HPEN pen, oldp;
+                GetClientRect(hwnd, &rc);
+                GetWindowRect(GetDlgItem(hwnd, IDOK), &btn_rc);
+                MapWindowPoints(0, hwnd, (POINT *)&btn_rc, 2);
+                top_rc = rc;
+                top_rc.bottom = max(0, btn_rc.top - mui_scale(10, dpi));
+                bot_rc = rc;
+                bot_rc.top = top_rc.bottom;
+                FillRect(hdc, &top_rc, prfdp->br_card);
+                FillRect(hdc, &bot_rc, prfdp->br_footer);
+                pen = CreatePen(PS_SOLID, 1, MUI_BORDER_SUBTLE);
+                oldp = SelectObject(hdc, pen);
+                MoveToEx(hdc, rc.left, bot_rc.top, NULL);
+                LineTo(hdc, rc.right, bot_rc.top);
+                SelectObject(hdc, oldp);
+                DeleteObject(pen);
+                if (prfdp->use_app_badge)
+                {
+                    RECT txt_rc, badge_rc;
+                    int bsz = mui_scale(32, dpi);
+                    int bx = mui_scale(16, dpi), by = mui_scale(16, dpi);
+                    HWND htxt = GetDlgItem(hwnd, IDC_RUNDLG_DESCRIPTION);
+                    if (htxt)
+                    {
+                        GetWindowRect(htxt, &txt_rc);
+                        MapWindowPoints(0, hwnd, (POINT *)&txt_rc, 2);
+                        bx = max(mui_scale(12, dpi), (txt_rc.left - bsz) / 2);
+                        by = max(mui_scale(12, dpi), txt_rc.top);
+                    }
+                    SetRect(&badge_rc, bx, by, bx + bsz, by + bsz);
+                    mui_draw_status_badge(hdc, &badge_rc, MUI_BADGE_APP);
+                }
+                SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, 1);
+                return TRUE;
+            }
+            break;
+
+        case WM_CTLCOLORSTATIC :
+            if (prfdp)
+            {
+                SetBkMode((HDC)wParam, TRANSPARENT);
+                SetTextColor((HDC)wParam, MUI_TEXT_PRIMARY);
+                SetBkColor((HDC)wParam, MUI_SURFACE_CARD);
+                return (INT_PTR)prfdp->br_card;
+            }
+            break;
+
+        case WM_CTLCOLORBTN :
+            if (prfdp)
+            {
+                SetBkColor((HDC)wParam, MUI_SURFACE_APP);
+                return (INT_PTR)prfdp->br_footer;
+            }
+            break;
+
+        case WM_DESTROY :
+            if (prfdp)
+            {
+                if (prfdp->hFont) { DeleteObject(prfdp->hFont); prfdp->hFont = NULL; }
+                if (prfdp->br_card) { DeleteObject(prfdp->br_card); prfdp->br_card = NULL; }
+                if (prfdp->br_footer) { DeleteObject(prfdp->br_footer); prfdp->br_footer = NULL; }
+            }
+            break;
 
         case WM_COMMAND :
             switch (LOWORD (wParam))

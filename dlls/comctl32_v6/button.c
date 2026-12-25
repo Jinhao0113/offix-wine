@@ -51,6 +51,7 @@
 #include "winbase.h"
 #include "wingdi.h"
 #include "winuser.h"
+#include "wine/modern_ui.h"
 #include "wine/debug.h"
 
 #include "comctl32.h"
@@ -2781,9 +2782,8 @@ static void PB_ThemedPaint(HTHEME theme, const BUTTON_INFO *infoPtr, HDC hDC, in
         nmcd.dwDrawStage = CDDS_POSTPAINT;
         SendMessageW(parent, WM_NOTIFY, nmcd.hdr.idFrom, (LPARAM)&nmcd);
     }
-    if (cdrf & CDRF_SKIPPOSTPAINT) return;
-
-    if (focused) DrawFocusRect(hDC, &focusRect);
+    (void)focused;
+    (void)focusRect;
 }
 
 static void CB_ThemedPaint(HTHEME theme, const BUTTON_INFO *infoPtr, HDC hDC, int state, UINT dtFlags, BOOL focused)
@@ -2888,15 +2888,8 @@ static void CB_ThemedPaint(HTHEME theme, const BUTTON_INFO *infoPtr, HDC hDC, in
         nmcd.dwDrawStage = CDDS_POSTPAINT;
         SendMessageW(parent, WM_NOTIFY, nmcd.hdr.idFrom, (LPARAM)&nmcd);
     }
-    if ((cdrf & CDRF_SKIPPOSTPAINT) || dtFlags == (UINT)-1L) goto cleanup;
-
-    if (focused)
-    {
-        label_rect.left--;
-        label_rect.right++;
-        IntersectRect(&label_rect, &label_rect, &old_label_rect);
-        DrawFocusRect(hDC, &label_rect);
-    }
+    (void)focused;
+    (void)old_label_rect;
 
 cleanup:
     SelectClipRgn(hDC, region);
@@ -3160,10 +3153,11 @@ static void CL_ThemedPaint(HTHEME theme, const BUTTON_INFO *infoPtr, HDC hDC, in
         {
             DTTOPTS opts;
 
-            r.top += txt_h;
+            r.top += txt_h + 2;
             opts.dwSize = sizeof(opts);
-            opts.dwFlags = DTT_FONTPROP;
+            opts.dwFlags = DTT_FONTPROP | DTT_TEXTCOLOR;
             opts.iFontPropId = TMT_BODYFONT;
+            opts.crText = (state == CMDLS_DISABLED) ? MUI_TEXT_DISABLED : MUI_TEXT_SECONDARY;
             DrawThemeTextEx(theme, hDC, part, state, infoPtr->note, infoPtr->note_length,
                             dtFlags | DT_NOPREFIX, &r, &opts);
         }
@@ -3188,21 +3182,7 @@ static void CL_ThemedPaint(HTHEME theme, const BUTTON_INFO *infoPtr, HDC hDC, in
         nmcd.dwDrawStage = CDDS_POSTPAINT;
         SendMessageW(parent, WM_NOTIFY, nmcd.hdr.idFrom, (LPARAM)&nmcd);
     }
-    if (cdrf & CDRF_SKIPPOSTPAINT) return;
-
-    if (focused)
-    {
-        MARGINS margins;
-
-        /* The focus rect has margins of a push button rather than command link... */
-        GetThemeMargins(theme, hDC, BP_PUSHBUTTON, state, TMT_CONTENTMARGINS, NULL, &margins);
-
-        rc.left += margins.cxLeftWidth;
-        rc.top += margins.cyTopHeight;
-        rc.right -= margins.cxRightWidth;
-        rc.bottom -= margins.cyBottomHeight;
-        DrawFocusRect(hDC, &rc);
-    }
+    (void)focused;
 }
 
 void BUTTON_Register(void)

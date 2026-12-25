@@ -42,6 +42,7 @@
 #include "shell32_main.h"
 #include "shfldr.h"
 #include "sherrors.h"
+#include "wine/modern_ui.h"
 #include "wine/debug.h"
 #include "wine/list.h"
 
@@ -94,6 +95,10 @@ struct confirm_msg_info
     LPWSTR lpszCaption;
     HICON hIcon;
     BOOL bYesToAll;
+    BOOL use_warning_badge;
+    HFONT hFont;
+    HBRUSH br_card;
+    HBRUSH br_footer;
 };
 
 /* as some buttons may be hidden and the dialog height may change we may need
@@ -111,7 +116,7 @@ static void confirm_msg_move_button(HWND hDlg, INT iId, INT *xPos, INT yOffset, 
         width = r.right - r.left;
         SetWindowPos(hButton, 0, *xPos - width, r.top - yOffset, 0, 0,
                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW );
-        *xPos -= width + 5;
+        *xPos -= width + 6;
     }
     else
         ShowWindow(hButton, SW_HIDE);
@@ -130,6 +135,7 @@ static INT_PTR ConfirmMsgBox_Paint(HWND hDlg)
     BeginPaint(hDlg, &ps);
     hdc = ps.hdc;
     SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, MUI_TEXT_PRIMARY);
 
     GetClientRect(GetDlgItem(hDlg, IDD_MESSAGE), &r);
     /* this will remap the rect to dialog coords */
@@ -145,15 +151,25 @@ static INT_PTR ConfirmMsgBox_Init(HWND hDlg, LPARAM lParam)
 {
     struct confirm_msg_info *info = (struct confirm_msg_info *)lParam;
     INT xPos, yOffset;
-    int width, height;
+    int width, height, dpi;
     HFONT hOldFont;
     HDC hdc;
     RECT r;
 
+    SetWindowLongPtrW(hDlg, DWLP_USER, (LONG_PTR)info);
+    dpi = GetDpiForWindow(hDlg);
+    info->hFont = mui_create_font(dpi, 95, FW_NORMAL);
+    info->br_card = CreateSolidBrush(MUI_SURFACE_CARD);
+    info->br_footer = CreateSolidBrush(MUI_SURFACE_APP);
+    mui_apply_font_tree(hDlg, info->hFont);
+
     SetWindowTextW(hDlg, info->lpszCaption);
     ShowWindow(GetDlgItem(hDlg, IDD_MESSAGE), SW_HIDE);
     SetPropW(hDlg, L"WINE_CONFIRM", info->lpszText);
-    SendDlgItemMessageW(hDlg, IDD_ICON, STM_SETICON, (WPARAM)info->hIcon, 0);
+    if (info->use_warning_badge)
+        ShowWindow(GetDlgItem(hDlg, IDD_ICON), SW_HIDE);
+    else
+        SendDlgItemMessageW(hDlg, IDD_ICON, STM_SETICON, (WPARAM)info->hIcon, 0);
 
     /* compute the text height and resize the dialog */
     GetClientRect(GetDlgItem(hDlg, IDD_MESSAGE), &r);
@@ -167,7 +183,7 @@ static INT_PTR ConfirmMsgBox_Init(HWND hDlg, LPARAM lParam)
     ReleaseDC(hDlg, hdc);
 
     GetClientRect(hDlg, &r);
-    xPos = r.right - 7;
+    xPos = r.right - mui_scale(14, dpi);
     GetWindowRect(hDlg, &r);
     width = r.right - r.left;
     height = r.bottom - r.top - yOffset;
@@ -183,10 +199,70 @@ static INT_PTR ConfirmMsgBox_Init(HWND hDlg, LPARAM lParam)
 
 static INT_PTR CALLBACK ConfirmMsgBoxProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
 {
+    struct confirm_msg_info *info = (struct confirm_msg_info *)GetWindowLongPtrW(hDlg, DWLP_USER);
+
     switch (uMsg)
     {
         case WM_INITDIALOG:
             return ConfirmMsgBox_Init(hDlg, lParam);
+        case WM_ERASEBKGND:
+            if (info)
+            {
+                HDC hdc = (HDC)wParam;
+                RECT rc, top_rc, bot_rc, btn_rc;
+                int dpi = GetDpiForWindow(hDlg);
+                HPEN pen, oldp;
+                GetClientRect(hDlg, &rc);
+                GetWindowRect(GetDlgItem(hDlg, IDYES), &btn_rc);
+                MapWindowPoints(0, hDlg, (POINT *)&btn_rc, 2);
+                top_rc = rc;
+                top_rc.bottom = max(0, btn_rc.top - mui_scale(10, dpi));
+                bot_rc = rc;
+                bot_rc.top = top_rc.bottom;
+                FillRect(hdc, &top_rc, info->br_card);
+                FillRect(hdc, &bot_rc, info->br_footer);
+                pen = CreatePen(PS_SOLID, 1, MUI_BORDER_SUBTLE);
+                oldp = SelectObject(hdc, pen);
+                MoveToEx(hdc, rc.left, bot_rc.top, NULL);
+                LineTo(hdc, rc.right, bot_rc.top);
+                SelectObject(hdc, oldp);
+                DeleteObject(pen);
+                if (info->use_warning_badge)
+                {
+                    RECT txt_rc, badge_rc;
+                    int bsz = mui_scale(32, dpi);
+                    int bx = mui_scale(18, dpi), by = mui_scale(18, dpi);
+                    HWND htxt = GetDlgItem(hDlg, IDD_MESSAGE);
+                    if (htxt)
+                    {
+                        GetWindowRect(htxt, &txt_rc);
+                        MapWindowPoints(0, hDlg, (POINT *)&txt_rc, 2);
+                        bx = max(mui_scale(14, dpi), (txt_rc.left - bsz) / 2);
+                        by = max(mui_scale(14, dpi), txt_rc.top);
+                    }
+                    SetRect(&badge_rc, bx, by, bx + bsz, by + bsz);
+                    mui_draw_status_badge(hdc, &badge_rc, MUI_BADGE_WARNING);
+                }
+                SetWindowLongPtrW(hDlg, DWLP_MSGRESULT, 1);
+                return TRUE;
+            }
+            break;
+        case WM_CTLCOLORSTATIC:
+            if (info)
+            {
+                SetBkMode((HDC)wParam, TRANSPARENT);
+                SetTextColor((HDC)wParam, MUI_TEXT_PRIMARY);
+                SetBkColor((HDC)wParam, MUI_SURFACE_CARD);
+                return (INT_PTR)info->br_card;
+            }
+            break;
+        case WM_CTLCOLORBTN:
+            if (info)
+            {
+                SetBkColor((HDC)wParam, MUI_SURFACE_APP);
+                return (INT_PTR)info->br_footer;
+            }
+            break;
         case WM_PAINT:
             return ConfirmMsgBox_Paint(hDlg);
         case WM_COMMAND:
@@ -195,18 +271,29 @@ static INT_PTR CALLBACK ConfirmMsgBoxProc(HWND hDlg, UINT uMsg, WPARAM wParam, L
         case WM_CLOSE:
             EndDialog(hDlg, IDCANCEL);
             break;
+        case WM_DESTROY:
+            RemovePropW(hDlg, L"WINE_CONFIRM");
+            if (info)
+            {
+                if (info->hFont) { DeleteObject(info->hFont); info->hFont = NULL; }
+                if (info->br_card) { DeleteObject(info->br_card); info->br_card = NULL; }
+                if (info->br_footer) { DeleteObject(info->br_footer); info->br_footer = NULL; }
+            }
+            break;
     }
     return FALSE;
 }
 
-static int SHELL_ConfirmMsgBox(HWND hWnd, LPWSTR lpszText, LPWSTR lpszCaption, HICON hIcon, BOOL bYesToAll)
+static int SHELL_ConfirmMsgBox(HWND hWnd, LPWSTR lpszText, LPWSTR lpszCaption, HICON hIcon, BOOL bYesToAll, BOOL use_warning_badge)
 {
     struct confirm_msg_info info;
 
+    memset(&info, 0, sizeof(info));
     info.lpszText = lpszText;
     info.lpszCaption = lpszCaption;
     info.hIcon = hIcon;
     info.bYesToAll = bYesToAll;
+    info.use_warning_badge = use_warning_badge;
     return DialogBoxParamW(shell32_hInstance, L"SHELL_YESTOALL_MSGBOX", hWnd, ConfirmMsgBoxProc, (LPARAM)&info);
 }
 
@@ -303,7 +390,8 @@ static BOOL SHELL_ConfirmDialogW(HWND hWnd, int nKindOfDialog, LPCWSTR szDir, FI
 
         hIcon = LoadIconW(ids.hIconInstance, (LPWSTR)MAKEINTRESOURCE(ids.icon_resource_id));
 
-        ret = SHELL_ConfirmMsgBox(hWnd, szBuffer, szCaption, hIcon, op && op->bManyItems);
+        ret = SHELL_ConfirmMsgBox(hWnd, szBuffer, szCaption, hIcon, op && op->bManyItems,
+                                  ids.hIconInstance == NULL && ids.icon_resource_id == (UINT)(ULONG_PTR)IDI_WARNING);
         if (op) {
             if (ret == IDD_YESTOALL) {
                 op->dwYesToAllMask |= (1 << nKindOfDialog);

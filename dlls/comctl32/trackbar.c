@@ -35,6 +35,7 @@
 #include "wine/debug.h"
 
 #include "comctl32.h"
+#include "wine/modern_ui.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(trackbar);
 
@@ -459,25 +460,50 @@ static void
 TRACKBAR_DrawChannel (const TRACKBAR_INFO *infoPtr, HDC hdc)
 {
     RECT rcChannel = infoPtr->rcChannel;
+    RECT rcActive;
+    BOOL vert  = (infoPtr->dwStyle & TBS_VERT) != 0;
+    BOOL dis   = (infoPtr->dwStyle & WS_DISABLED) != 0;
+    BOOL gnome = mui_is_gnome_style();
+    int dpi    = GetDpiForWindow(infoPtr->hwndSelf);
 
-#if __WINE_COMCTL32_VERSION == 6
-    HTHEME theme = GetWindowTheme (infoPtr->hwndSelf);
-
-    if (theme)
+    if (vert)
     {
-        int part = (infoPtr->dwStyle & TBS_VERT) ? TKP_TRACKVERT : TKP_TRACK;
-        DrawThemeBackground (theme, hdc, part, TKS_NORMAL, &rcChannel, 0);
+        int cx = (rcChannel.left + rcChannel.right) / 2;
+        int hw = max(2, mui_scale(2, dpi));
+        rcChannel.left = cx - hw;
+        rcChannel.right = cx + hw;
+    }
+    else
+    {
+        int cy = (rcChannel.top + rcChannel.bottom) / 2;
+        int hh = max(2, mui_scale(2, dpi));
+        rcChannel.top = cy - hh;
+        rcChannel.bottom = cy + hh;
+    }
+
+    if (!gnome)
+    {
+        /* Authentic Windows 10 4px rectangular trackbar channel */
+        mui_draw_round_rect(hdc, &rcChannel, 0.0f, RGB(231, 234, 234), RGB(231, 234, 234), 1.0f,
+                            RGB(214, 214, 214), 1.0f, 1.0f);
         return;
     }
-#endif
 
-    DrawEdge (hdc, &rcChannel, EDGE_SUNKEN, BF_RECT | BF_ADJUST);
-    if (infoPtr->dwStyle & TBS_ENABLESELRANGE)
     {
-        /* fill the channel */
-        FillRect (hdc, &rcChannel, GetStockObject (WHITE_BRUSH));
-        if (TRACKBAR_HasSelection (infoPtr))
-            FillRect (hdc, &infoPtr->rcSelection, GetSysColorBrush (COLOR_HIGHLIGHT));
+        float pill_r = 0.5f * (float)min(rcChannel.right - rcChannel.left, rcChannel.bottom - rcChannel.top);
+        mui_draw_round_rect(hdc, &rcChannel, pill_r, MUI_SURFACE_TRACK, MUI_SURFACE_TRACK, 1.0f, 0, 0.0f, 0.0f);
+
+        rcActive = rcChannel;
+        if (vert)
+            rcActive.bottom = min(rcChannel.bottom, max(rcChannel.top, (infoPtr->rcThumb.top + infoPtr->rcThumb.bottom) / 2));
+        else
+            rcActive.right = min(rcChannel.right, max(rcChannel.left, (infoPtr->rcThumb.left + infoPtr->rcThumb.right) / 2));
+
+        if (rcActive.right > rcActive.left && rcActive.bottom > rcActive.top)
+        {
+            COLORREF act = dis ? MUI_BORDER_STRONG : MUI_ACCENT;
+            mui_draw_round_rect(hdc, &rcActive, pill_r, act, act, 1.0f, 0, 0.0f, 0.0f);
+        }
     }
 }
 
@@ -744,6 +770,45 @@ TRACKBAR_DrawThumb (TRACKBAR_INFO *infoPtr, HDC hdc)
         return;
     }
 #endif
+
+    {
+        int w = infoPtr->rcThumb.right - infoPtr->rcThumb.left;
+        int h = infoPtr->rcThumb.bottom - infoPtr->rcThumb.top;
+        BOOL dis = (infoPtr->dwStyle & WS_DISABLED) != 0;
+        BOOL drag = (infoPtr->flags & TB_DRAG_MODE) != 0;
+        if (!mui_is_gnome_style())
+        {
+            RECT bar = infoPtr->rcThumb;
+            int dpi = GetDpiForWindow(infoPtr->hwndSelf);
+            COLORREF col = dis ? RGB(204, 204, 204) : (drag ? RGB(23, 23, 23) : MUI_ACCENT);
+            if (infoPtr->dwStyle & TBS_VERT)
+            {
+                int cy = (bar.top + bar.bottom) / 2, hh = max(3, mui_scale(4, dpi));
+                bar.top = cy - hh; bar.bottom = cy + hh;
+            }
+            else
+            {
+                int cx = (bar.left + bar.right) / 2, hw = max(3, mui_scale(4, dpi));
+                bar.left = cx - hw; bar.right = cx + hw;
+            }
+            mui_draw_round_rect(hdc, &bar, 0.0f, col, col, 1.0f, 0, 0.0f, 0.0f);
+            return;
+        }
+        else
+        {
+            MUI_CANVAS cv;
+            COLORREF brd = dis ? RGB(210, 210, 212) : (drag ? MUI_ACCENT : RGB(164, 164, 168));
+            if (w > 2 && h > 2 && mui_canvas_begin(hdc, &cv, w, h))
+            {
+                float r_th = 0.45f * (float)min(w, h);
+                mui_canvas_circle(&cv, 0.5f * w, 0.5f * h, r_th,
+                                  RGB(255, 255, 255), RGB(255, 255, 255), 1.0f,
+                                  brd, drag ? 1.5f : 1.15f, 1.0f);
+                mui_canvas_flush_and_end(hdc, &cv, infoPtr->rcThumb.left, infoPtr->rcThumb.top);
+                return;
+            }
+        }
+    }
 
     if (infoPtr->dwStyle & WS_DISABLED || infoPtr->flags & TB_DRAG_MODE)
     {
@@ -1013,10 +1078,8 @@ TRACKBAR_Refresh (TRACKBAR_INFO *infoPtr, HDC hdcDst)
 	}
     }
 
-    /* draw focus rectangle */
-    if (infoPtr->flags & TB_IS_FOCUSED) {
-	DrawFocusRect(hdc, &rcClient);
-    }
+    /* draw focus rectangle (suppressed in modern Win10/GNOME styles) */
+    (void)0;
 
     /* finish up the painting */
     if (gcdrf & CDRF_NOTIFYPOSTPAINT)

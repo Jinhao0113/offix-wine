@@ -46,6 +46,73 @@ static const UINT dpi_values[] = { 96, 120, 144, 168, 192, 216, 240, 288, 336, 3
 static const struct
 {
     UINT str_id;
+    const WCHAR *backend_val;
+    const WCHAR *graphics_val;
+} display_backends[] =
+{
+    { IDS_DISPLAY_WAYLAND, L"wayland", L"wayland" },
+    { IDS_DISPLAY_AUTO,    L"auto",    L"wayland,x11" },
+    { IDS_DISPLAY_X11,     L"x11",     L"x11" },
+};
+
+static void init_display_backend_combo(HWND dialog)
+{
+    HWND combo = GetDlgItem(dialog, IDC_DISPLAY_BACKEND);
+    UINT i;
+
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    for (i = 0; i < ARRAY_SIZE(display_backends); i++)
+    {
+        WCHAR *label = load_string(display_backends[i].str_id);
+        SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)label);
+        free(label);
+    }
+}
+
+static void update_display_backend_combo(HWND dialog)
+{
+    HWND combo = GetDlgItem(dialog, IDC_DISPLAY_BACKEND);
+    WCHAR *buf;
+    int sel = 0;
+    UINT i;
+
+    buf = get_reg_key(config_key, L"Drivers", L"DisplayBackend", NULL);
+    if (!buf || !buf[0])
+    {
+        free(buf);
+        buf = get_reg_key(config_key, L"Drivers", L"Graphics", L"wayland");
+    }
+    for (i = 0; i < ARRAY_SIZE(display_backends); i++)
+    {
+        if (!wcsicmp(buf, display_backends[i].backend_val) ||
+            !wcsicmp(buf, display_backends[i].graphics_val))
+        {
+            sel = i;
+            break;
+        }
+    }
+    if (!wcsicmp(buf, L"mac,wayland,x11"))
+        sel = 1;
+    else if (!wcsicmp(buf, L"mac,x11,wayland") || !wcsicmp(buf, L"x11,wayland"))
+        sel = 2;
+    free(buf);
+    SendMessageW(combo, CB_SETCURSEL, sel, 0);
+}
+
+static void on_display_backend_changed(HWND dialog)
+{
+    int sel = SendDlgItemMessageW(dialog, IDC_DISPLAY_BACKEND, CB_GETCURSEL, 0, 0);
+
+    if (sel >= 0 && sel < (int)ARRAY_SIZE(display_backends))
+    {
+        set_reg_key(config_key, L"Drivers", L"DisplayBackend", display_backends[sel].backend_val);
+        set_reg_key(config_key, L"Drivers", L"Graphics", display_backends[sel].graphics_val);
+    }
+}
+
+static const struct
+{
+    UINT str_id;
     const WCHAR *reg_val;
 } d2d_aa_modes[] =
 {
@@ -76,7 +143,7 @@ static void update_d2d_aa_combo(HWND dialog)
     int sel = 0;
     UINT i;
 
-    buf = get_reg_key(config_key, keypath(L"Direct2D"), L"AntialiasMode", L"shader");
+    buf = get_reg_key(config_key, keypath(L"Direct2D"), L"AntialiasMode", L"both");
     for (i = 0; i < ARRAY_SIZE(d2d_aa_modes); i++)
     {
         if (!wcsicmp(buf, d2d_aa_modes[i].reg_val))
@@ -213,6 +280,7 @@ static void init_dialog(HWND dialog)
 	CheckDlgButton(dialog, IDC_ENABLE_DECORATED, BST_UNCHECKED);
     free(buf);
 
+    update_display_backend_combo(dialog);
     update_d2d_aa_combo(dialog);
 
     updating_ui = FALSE;
@@ -400,6 +468,7 @@ GraphDlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
 	    init_dpi_editbox(hDlg);
 	    init_trackbar(hDlg);
             update_font_preview(hDlg);
+            init_display_backend_combo(hDlg);
             init_d2d_aa_combo(hDlg);
 	    break;
 
@@ -445,7 +514,9 @@ GraphDlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
 		case CBN_SELCHANGE: {
 		    if (updating_ui) break;
 		    SendMessageW(GetParent(hDlg), PSM_CHANGED, 0, 0);
-		    if (LOWORD(wParam) == IDC_D2D_AA_MODE)
+		    if (LOWORD(wParam) == IDC_DISPLAY_BACKEND)
+			on_display_backend_changed(hDlg);
+		    else if (LOWORD(wParam) == IDC_D2D_AA_MODE)
 			on_d2d_aa_mode_changed(hDlg);
 		    break;
 		}

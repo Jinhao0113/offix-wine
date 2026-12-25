@@ -36,6 +36,7 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <wine/debug.h>
+#include <wine/modern_ui.h>
 
 #include "resource.h"
 #include "winecfg.h"
@@ -403,6 +404,7 @@ static void do_apply_theme (HWND dialog, int themeIndex, int colorIndex, int siz
 
 static BOOL updating_ui;
 static BOOL theme_dirty;
+static BOOL ui_style_dirty;
 
 static void enable_size_and_color_controls (HWND dialog, BOOL enable)
 {
@@ -452,6 +454,17 @@ static void init_dialog (HWND dialog)
     apps_use_light_theme = get_app_theme();
     SendDlgItemMessageW( dialog, IDC_THEME_APPCOMBO, CB_SETCURSEL, app_themes[apps_use_light_theme].value, 0 );
 
+    {
+        WCHAR style_str[256];
+        SendDlgItemMessageW( dialog, IDC_UI_STYLE_COMBO, CB_RESETCONTENT, 0, 0 );
+        LoadStringW( GetModuleHandleW(NULL), IDS_UISTYLE_WIN10, style_str, ARRAY_SIZE(style_str) );
+        SendDlgItemMessageW( dialog, IDC_UI_STYLE_COMBO, CB_ADDSTRING, 0, (LPARAM)style_str );
+        LoadStringW( GetModuleHandleW(NULL), IDS_UISTYLE_GNOME, style_str, ARRAY_SIZE(style_str) );
+        SendDlgItemMessageW( dialog, IDC_UI_STYLE_COMBO, CB_ADDSTRING, 0, (LPARAM)style_str );
+        SendDlgItemMessageW( dialog, IDC_UI_STYLE_COMBO, CB_SETCURSEL, mui_is_gnome_style() ? 1 : 0, 0 );
+        ui_style_dirty = FALSE;
+    }
+
     SendDlgItemMessageW( dialog, IDC_SYSPARAM_SIZE_UD, UDM_SETBUDDY, (WPARAM)GetDlgItem(dialog, IDC_SYSPARAM_SIZE), 0 );
 }
 
@@ -473,6 +486,8 @@ static void update_dialog (HWND dialog)
         enable_size_and_color_controls (dialog, TRUE);
     }
     theme_dirty = FALSE;
+    SendDlgItemMessageW( dialog, IDC_UI_STYLE_COMBO, CB_SETCURSEL, mui_is_gnome_style() ? 1 : 0, 0 );
+    ui_style_dirty = FALSE;
 
     SendDlgItemMessageW(dialog, IDC_SYSPARAM_SIZE_UD, UDM_SETRANGE, 0, MAKELONG(100, 8));
 
@@ -508,6 +523,15 @@ static void apply_theme(HWND dialog)
 {
     int themeIndex, colorIndex, sizeIndex;
 
+    if (ui_style_dirty)
+    {
+        int sel = SendDlgItemMessageW(dialog, IDC_UI_STYLE_COMBO, CB_GETCURSEL, 0, 0);
+        mui_set_style(sel == 1 ? MUI_STYLE_GNOME : MUI_STYLE_WIN10);
+        ui_style_dirty = FALSE;
+        SendMessageW(GetParent(dialog), WM_WINECFG_RESTYLE, 0, 0);
+        SendNotifyMessageW(HWND_BROADCAST, WM_THEMECHANGED, 0, 0);
+    }
+
     if (!theme_dirty) return;
 
     themeIndex = SendMessageW (GetDlgItem (dialog, IDC_THEME_THEMECOMBO),
@@ -519,6 +543,8 @@ static void apply_theme(HWND dialog)
 
     do_apply_theme (dialog, themeIndex, colorIndex, sizeIndex);
     theme_dirty = FALSE;
+    SendDlgItemMessageW( dialog, IDC_UI_STYLE_COMBO, CB_SETCURSEL, mui_is_gnome_style() ? 1 : 0, 0 );
+    ui_style_dirty = FALSE;
 }
 
 static struct
@@ -1234,6 +1260,7 @@ ThemeDlgProc (HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
                     if (updating_ui) break;
                     switch (LOWORD(wParam))
                     {
+                        case IDC_UI_STYLE_COMBO: ui_style_dirty = TRUE; break;
                         case IDC_THEME_APPCOMBO: /* fall through */
                         case IDC_THEME_THEMECOMBO: on_theme_changed(hDlg); break;
                         case IDC_THEME_COLORCOMBO: /* fall through */

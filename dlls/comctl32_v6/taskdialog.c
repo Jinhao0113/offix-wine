@@ -31,17 +31,18 @@
 #include "commctrl.h"
 #include "winerror.h"
 #include "comctl32.h"
+#include "wine/modern_ui.h"
 
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(taskdialog);
 
-static const UINT DIALOG_MIN_WIDTH = 240;
-static const UINT DIALOG_SPACING = 5;
-static const UINT DIALOG_BUTTON_WIDTH = 50;
-static const UINT DIALOG_BUTTON_HEIGHT = 14;
-static const UINT DIALOG_EXPANDO_ICON_WIDTH = 10;
-static const UINT DIALOG_EXPANDO_ICON_HEIGHT = 10;
+static const UINT DIALOG_MIN_WIDTH = 260;
+static const UINT DIALOG_SPACING = 7;
+static const UINT DIALOG_BUTTON_WIDTH = 54;
+static const UINT DIALOG_BUTTON_HEIGHT = 17;
+static const UINT DIALOG_EXPANDO_ICON_WIDTH = 12;
+static const UINT DIALOG_EXPANDO_ICON_HEIGHT = 12;
 static const UINT DIALOG_TIMER_MS = 200;
 
 static const UINT ID_TIMER = 1;
@@ -85,6 +86,15 @@ struct taskdialog_info
     WCHAR *expanded_text;
     WCHAR *collapsed_text;
     BOOL had_first_layout;
+    HBRUSH br_card;
+    HBRUSH br_footer;
+    LONG footer_bar_top;
+    BOOL has_vector_badge;
+    enum mui_badge_kind badge_kind;
+    RECT badge_rc;
+    HICON owned_footer_icon;
+    HICON owned_caption_big;
+    HICON owned_caption_small;
 };
 
 struct button_layout_info
@@ -432,7 +442,7 @@ static void taskdialog_get_expando_size(struct taskdialog_info *dialog_info, HWN
     HDC hdc;
     RECT rect = {0};
     LONG icon_width, icon_height;
-    INT text_offset;
+    INT text_offset, dpi = GetDpiForWindow(dialog_info->hwnd);
     LONG max_width, max_text_height;
 
     hdc = GetDC(hwnd);
@@ -444,27 +454,27 @@ static void taskdialog_get_expando_size(struct taskdialog_info *dialog_info, HWN
     taskdialog_du_to_px(dialog_info, &icon_width, &icon_height);
 
     GetCharWidthW(hdc, '0', '0', &text_offset);
-    text_offset /= 2;
+    text_offset = max(text_offset / 2, mui_scale(6, dpi));
 
     if (dialog_info->taskconfig->dwFlags & TDF_RTL_LAYOUT)
         style |= DT_RIGHT | DT_RTLREADING;
     else
         style |= DT_LEFT;
 
-    max_width = DIALOG_MIN_WIDTH / 2;
+    max_width = DIALOG_MIN_WIDTH * 2 / 3;
     taskdialog_du_to_px(dialog_info, &max_width, NULL);
 
-    rect.right = max_width - icon_width - text_offset;
+    SetRect(&rect, 0, 0, max_width - icon_width - text_offset, 0);
     max_text_height = DrawTextW(hdc, dialog_info->expanded_text, -1, &rect, style);
     size->cy = max(max_text_height, icon_height);
     size->cx = rect.right - rect.left;
 
-    rect.right = max_width - icon_width - text_offset;
+    SetRect(&rect, 0, 0, max_width - icon_width - text_offset, 0);
     max_text_height = DrawTextW(hdc, dialog_info->collapsed_text, -1, &rect, style);
     size->cy = max(size->cy, max_text_height);
     size->cx = max(size->cx, rect.right - rect.left);
 
-    size->cx += icon_width + text_offset;
+    size->cx += icon_width + text_offset + mui_scale(6, dpi);
     size->cx = min(size->cx, max_width);
 
     if (old_hfont) SelectObject(hdc, old_hfont);
@@ -485,13 +495,50 @@ static ULONG_PTR taskdialog_get_standard_icon(LPCWSTR icon)
         return (ULONG_PTR)icon;
 }
 
+static BOOL taskdialog_map_standard_badge(LPCWSTR icon, enum mui_badge_kind *out_kind)
+{
+    if (icon == TD_INFORMATION_ICON) { *out_kind = MUI_BADGE_INFO;    return TRUE; }
+    if (icon == TD_WARNING_ICON)     { *out_kind = MUI_BADGE_WARNING; return TRUE; }
+    if (icon == TD_ERROR_ICON)       { *out_kind = MUI_BADGE_ERROR;   return TRUE; }
+    if (icon == TD_SHIELD_ICON)      { *out_kind = MUI_BADGE_SHIELD;  return TRUE; }
+    return FALSE;
+}
+
 static void taskdialog_set_icon(struct taskdialog_info *dialog_info, INT element, HICON icon)
 {
     DWORD flags = dialog_info->taskconfig->dwFlags;
     INT cx = 0, cy = 0;
-    HICON hicon;
+    HICON hicon = NULL;
+    enum mui_badge_kind std_kind;
 
     if (!icon) return;
+
+    if (element == TDIE_ICON_MAIN && dialog_info->has_vector_badge)
+    {
+        /* Modal Windows 10 TaskDialogs do not display a redundant status icon in the titlebar */
+        if (flags & TDF_CAN_BE_MINIMIZED)
+        {
+            if (dialog_info->owned_caption_big) DestroyIcon(dialog_info->owned_caption_big);
+            if (dialog_info->owned_caption_small) DestroyIcon(dialog_info->owned_caption_small);
+            dialog_info->owned_caption_big   = mui_create_badge_hicon(dialog_info->badge_kind, GetSystemMetrics(SM_CXICON));
+            dialog_info->owned_caption_small = mui_create_badge_hicon(dialog_info->badge_kind, GetSystemMetrics(SM_CXSMICON));
+            if (dialog_info->owned_caption_big)
+                SendMessageW(dialog_info->hwnd, WM_SETICON, (WPARAM)ICON_BIG, (LPARAM)dialog_info->owned_caption_big);
+            if (dialog_info->owned_caption_small)
+                SendMessageW(dialog_info->hwnd, WM_SETICON, (WPARAM)ICON_SMALL, (LPARAM)dialog_info->owned_caption_small);
+        }
+        return;
+    }
+
+    if (element == TDIE_ICON_FOOTER && !(flags & TDF_USE_HICON_FOOTER) &&
+        taskdialog_map_standard_badge((LPCWSTR)icon, &std_kind))
+    {
+        if (dialog_info->owned_footer_icon) DestroyIcon(dialog_info->owned_footer_icon);
+        dialog_info->owned_footer_icon = mui_create_badge_hicon(std_kind, GetSystemMetrics(SM_CXSMICON));
+        if (dialog_info->owned_footer_icon)
+            SendMessageW(dialog_info->footer_icon, STM_SETICON, (WPARAM)dialog_info->owned_footer_icon, 0);
+        return;
+    }
 
     if (((flags & TDF_USE_HICON_MAIN) && element == TDIE_ICON_MAIN)
         || ((flags & TDF_USE_HICON_FOOTER) && element == TDIE_ICON_FOOTER))
@@ -562,12 +609,33 @@ static void taskdialog_check_default_radio_buttons(struct taskdialog_info *dialo
     }
 }
 
+static void taskdialog_update_vector_badge(struct taskdialog_info *dialog_info, LPCWSTR icon)
+{
+    if ((dialog_info->taskconfig->dwFlags & TDF_USE_HICON_MAIN) || !icon)
+    {
+        dialog_info->has_vector_badge = FALSE;
+        return;
+    }
+    if (icon == TD_INFORMATION_ICON)
+    { dialog_info->has_vector_badge = TRUE; dialog_info->badge_kind = MUI_BADGE_INFO; }
+    else if (icon == TD_WARNING_ICON)
+    { dialog_info->has_vector_badge = TRUE; dialog_info->badge_kind = MUI_BADGE_WARNING; }
+    else if (icon == TD_ERROR_ICON)
+    { dialog_info->has_vector_badge = TRUE; dialog_info->badge_kind = MUI_BADGE_ERROR; }
+    else if (icon == TD_SHIELD_ICON)
+    { dialog_info->has_vector_badge = TRUE; dialog_info->badge_kind = MUI_BADGE_SHIELD; }
+    else
+        dialog_info->has_vector_badge = FALSE;
+}
+
 static void taskdialog_add_main_icon(struct taskdialog_info *dialog_info)
 {
     if (!dialog_info->taskconfig->hMainIcon) return;
 
+    taskdialog_update_vector_badge(dialog_info, dialog_info->taskconfig->pszMainIcon);
     dialog_info->main_icon =
-        CreateWindowW(WC_STATICW, NULL, WS_CHILD | WS_VISIBLE | SS_ICON, 0, 0, 0, 0, dialog_info->hwnd, NULL, 0, NULL);
+        CreateWindowW(WC_STATICW, NULL, WS_CHILD | (dialog_info->has_vector_badge ? 0 : WS_VISIBLE) | SS_ICON,
+                      0, 0, 0, 0, dialog_info->hwnd, NULL, 0, NULL);
     taskdialog_set_icon(dialog_info, TDIE_ICON_MAIN, dialog_info->taskconfig->hMainIcon);
 }
 
@@ -593,17 +661,10 @@ static HWND taskdialog_create_label(struct taskdialog_info *dialog_info, const W
 static void taskdialog_add_main_instruction(struct taskdialog_info *dialog_info)
 {
     const TASKDIALOGCONFIG *taskconfig = dialog_info->taskconfig;
-    NONCLIENTMETRICSW ncm;
 
     if (!taskconfig->pszMainInstruction) return;
 
-    ncm.cbSize = sizeof(ncm);
-    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, ncm.cbSize, &ncm, 0);
-    /* 1.25 times the height */
-    ncm.lfMessageFont.lfHeight = ncm.lfMessageFont.lfHeight * 5 / 4;
-    ncm.lfMessageFont.lfWeight = FW_BOLD;
-    dialog_info->main_instruction_font = CreateFontIndirectW(&ncm.lfMessageFont);
-
+    dialog_info->main_instruction_font = mui_create_font(GetDpiForWindow(dialog_info->hwnd), 130, 600);
     dialog_info->main_instruction =
         taskdialog_create_label(dialog_info, taskconfig->pszMainInstruction, dialog_info->main_instruction_font, FALSE);
 }
@@ -880,10 +941,12 @@ static void taskdialog_layout(struct taskdialog_info *dialog_info)
     main_icon_bottom = 0;
     if (dialog_info->main_icon)
     {
+        int icon_px = mui_scale(36, GetDpiForWindow(dialog_info->hwnd));
         x = h_spacing;
         y = dialog_height + v_spacing;
-        size.cx = GetSystemMetrics(SM_CXICON);
-        size.cy = GetSystemMetrics(SM_CYICON);
+        size.cx = icon_px;
+        size.cy = icon_px;
+        SetRect(&dialog_info->badge_rc, x, y, x + size.cx, y + size.cy);
         SetWindowPos(dialog_info->main_icon, 0, x, y, size.cx, size.cy, SWP_NOZORDER);
         main_icon_right = x + size.cx;
         main_icon_bottom = y + size.cy;
@@ -904,10 +967,11 @@ static void taskdialog_layout(struct taskdialog_info *dialog_info)
     /* Progress bar */
     if (dialog_info->progress_bar)
     {
+        int dpi = GetDpiForWindow(dialog_info->hwnd);
         x = main_icon_right + h_spacing;
         y = dialog_height + v_spacing;
         size.cx = dialog_width - x - h_spacing;
-        size.cy = GetSystemMetrics(SM_CYVSCROLL);
+        size.cy = mui_scale(mui_is_gnome_style() ? 8 : 15, dpi);
         SetWindowPos(dialog_info->progress_bar, 0, x, y, size.cx, size.cy, SWP_NOZORDER);
         dialog_height = y + size.cy;
     }
@@ -927,19 +991,16 @@ static void taskdialog_layout(struct taskdialog_info *dialog_info)
     for (i = 0; i < dialog_info->command_link_count; i++)
     {
         x = main_icon_right + h_spacing;
-        y = dialog_height;
-        /* Only add spacing for the first command links. There is no vertical spacing between command links */
-        if (!i)
-            y += v_spacing;
+        y = dialog_height + (!i ? v_spacing : mui_scale(4, GetDpiForWindow(dialog_info->hwnd)));
         taskdialog_get_button_size(dialog_info, dialog_info->command_links[i], dialog_width - x - h_spacing, &size);
         size.cx = dialog_width - x - h_spacing;
-        /* Add spacing */
         size.cy += 4;
         SetWindowPos(dialog_info->command_links[i], 0, x, y, size.cx, size.cy, SWP_NOZORDER);
         dialog_height = y + size.cy;
     }
 
-    dialog_height = max(dialog_height, main_icon_bottom);
+    dialog_height = max(dialog_height, main_icon_bottom) + v_spacing;
+    dialog_info->footer_bar_top = dialog_height;
 
     expando_right = 0;
     expando_bottom = dialog_height;
@@ -1094,54 +1155,53 @@ static void taskdialog_layout(struct taskdialog_info *dialog_info)
 
 static void taskdialog_draw_expando_control(struct taskdialog_info *dialog_info, LPDRAWITEMSTRUCT dis)
 {
-    HWND hwnd;
-    HDC hdc;
-    RECT rect = {0};
+    HDC hdc = dis->hDC;
+    RECT icon_rc, text_rc;
     WCHAR *text;
-    LONG icon_width, icon_height;
-    INT text_offset;
-    UINT style = DFCS_FLAT;
-    BOOL draw_focus;
+    LONG icon_width = DIALOG_EXPANDO_ICON_WIDTH;
+    LONG icon_height = DIALOG_EXPANDO_ICON_HEIGHT;
+    INT text_offset, dpi = GetDpiForWindow(dialog_info->hwnd);
 
-    hdc = dis->hDC;
-    hwnd = dis->hwndItem;
+    FillRect(hdc, &dis->rcItem, dialog_info->br_footer ? dialog_info->br_footer : GetSysColorBrush(COLOR_BTNFACE));
 
-    SendMessageW(hwnd, WM_ERASEBKGND, (WPARAM)hdc, 0);
-
-    icon_width = DIALOG_EXPANDO_ICON_WIDTH;
-    icon_height = DIALOG_EXPANDO_ICON_HEIGHT;
     taskdialog_du_to_px(dialog_info, &icon_width, &icon_height);
-    rect.right = icon_width;
-    rect.bottom = icon_height;
-    style |= dialog_info->expanded ? DFCS_SCROLLUP : DFCS_SCROLLDOWN;
-    DrawFrameControl(hdc, &rect, DFC_SCROLL, style);
+    SetRect(&icon_rc, dis->rcItem.left, dis->rcItem.top,
+            dis->rcItem.left + icon_width, dis->rcItem.top + icon_height);
+    mui_draw_round_rect(hdc, &icon_rc,
+                        mui_is_gnome_style() ? (float)mui_scale(4, dpi) : (0.5f * (float)min(icon_width, icon_height)),
+                        MUI_SURFACE_CARD, MUI_SURFACE_CARD, 1.0f, MUI_BORDER_DEFAULT, 1.0f, 1.0f);
+    mui_draw_chevron(hdc, &icon_rc, dialog_info->expanded ? 1 : 0, MUI_TEXT_SECONDARY,
+                     max(1.2f, (float)mui_scale(13, dpi) * 0.1f));
 
     GetCharWidthW(hdc, '0', '0', &text_offset);
-    text_offset /= 2;
+    text_offset = max(text_offset / 2, mui_scale(6, dpi));
 
-    rect = dis->rcItem;
-    rect.left += icon_width + text_offset;
+    text_rc = dis->rcItem;
+    text_rc.left += icon_width + text_offset;
     text = dialog_info->expanded ? dialog_info->expanded_text : dialog_info->collapsed_text;
-    DrawTextW(hdc, text, -1, &rect, DT_WORDBREAK | DT_END_ELLIPSIS | DT_EXPANDTABS);
-
-    draw_focus = (dis->itemState & ODS_FOCUS) && !(dis->itemState & ODS_NOFOCUSRECT);
-    if(draw_focus) DrawFocusRect(hdc, &rect);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, MUI_TEXT_SECONDARY);
+    {
+        RECT calc_rc = text_rc;
+        INT th = DrawTextW(hdc, text, -1, &calc_rc, DT_WORDBREAK | DT_EXPANDTABS | DT_CALCRECT);
+        if (th > 0 && th < icon_height)
+            text_rc.top += (icon_height - th) / 2;
+    }
+    DrawTextW(hdc, text, -1, &text_rc, DT_WORDBREAK | DT_END_ELLIPSIS | DT_EXPANDTABS);
 }
 
 static void taskdialog_init(struct taskdialog_info *dialog_info, HWND hwnd)
 {
     const TASKDIALOGCONFIG *taskconfig = dialog_info->taskconfig;
-    NONCLIENTMETRICSW ncm;
     HDC hdc;
     INT id;
-
-    ncm.cbSize = sizeof(ncm);
-    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, ncm.cbSize, &ncm, 0);
 
     memset(dialog_info, 0, sizeof(*dialog_info));
     dialog_info->taskconfig = taskconfig;
     dialog_info->hwnd = hwnd;
-    dialog_info->font = CreateFontIndirectW(&ncm.lfMessageFont);
+    dialog_info->font = mui_create_font(GetDpiForWindow(hwnd), 95, FW_NORMAL);
+    dialog_info->br_card = CreateSolidBrush(MUI_SURFACE_CARD);
+    dialog_info->br_footer = CreateSolidBrush(MUI_SURFACE_APP);
 
     hdc = GetDC(dialog_info->hwnd);
     SelectObject(hdc, dialog_info->font);
@@ -1202,6 +1262,11 @@ static void taskdialog_destroy(struct taskdialog_info *dialog_info)
     if (dialog_info->taskconfig->dwFlags & TDF_CALLBACK_TIMER) KillTimer(dialog_info->hwnd, ID_TIMER);
     if (dialog_info->font) DeleteObject(dialog_info->font);
     if (dialog_info->main_instruction_font) DeleteObject(dialog_info->main_instruction_font);
+    if (dialog_info->br_card) DeleteObject(dialog_info->br_card);
+    if (dialog_info->br_footer) DeleteObject(dialog_info->br_footer);
+    if (dialog_info->owned_footer_icon) { DestroyIcon(dialog_info->owned_footer_icon); dialog_info->owned_footer_icon = NULL; }
+    if (dialog_info->owned_caption_big) { DestroyIcon(dialog_info->owned_caption_big); dialog_info->owned_caption_big = NULL; }
+    if (dialog_info->owned_caption_small) { DestroyIcon(dialog_info->owned_caption_small); dialog_info->owned_caption_small = NULL; }
     Free(dialog_info->buttons);
     Free(dialog_info->radio_buttons);
     Free(dialog_info->command_links);
@@ -1297,8 +1362,72 @@ static INT_PTR CALLBACK taskdialog_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             taskdialog_button_set_shield(dialog_info, wParam, lParam);
             break;
         case TDM_UPDATE_ICON:
+            if (wParam == TDIE_ICON_MAIN)
+            {
+                taskdialog_update_vector_badge(dialog_info, (LPCWSTR)lParam);
+                if (dialog_info->main_icon)
+                    ShowWindow(dialog_info->main_icon, dialog_info->has_vector_badge ? SW_HIDE : SW_SHOW);
+                InvalidateRect(hwnd, NULL, TRUE);
+            }
             taskdialog_set_icon(dialog_info, wParam, (HICON)lParam);
             break;
+        case WM_ERASEBKGND:
+            if (dialog_info)
+            {
+                HDC hdc = (HDC)wParam;
+                RECT rc, top_rc, bot_rc;
+                HPEN pen, oldp;
+                GetClientRect(hwnd, &rc);
+                top_rc = rc;
+                top_rc.bottom = min(rc.bottom, dialog_info->footer_bar_top);
+                bot_rc = rc;
+                bot_rc.top = top_rc.bottom;
+                FillRect(hdc, &top_rc, dialog_info->br_card);
+                if (bot_rc.bottom > bot_rc.top)
+                {
+                    FillRect(hdc, &bot_rc, dialog_info->br_footer);
+                    pen = CreatePen(PS_SOLID, 1, MUI_BORDER_SUBTLE);
+                    oldp = SelectObject(hdc, pen);
+                    MoveToEx(hdc, rc.left, bot_rc.top, NULL);
+                    LineTo(hdc, rc.right, bot_rc.top);
+                    SelectObject(hdc, oldp);
+                    DeleteObject(pen);
+                }
+                if (dialog_info->has_vector_badge)
+                    mui_draw_status_badge(hdc, &dialog_info->badge_rc, dialog_info->badge_kind);
+                SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, 1);
+                return TRUE;
+            }
+            return FALSE;
+        case WM_CTLCOLORSTATIC:
+            if (dialog_info)
+            {
+                HDC hdc = (HDC)wParam;
+                HWND ctrl = (HWND)lParam;
+                BOOL in_footer = (ctrl == dialog_info->verification_box ||
+                                  ctrl == dialog_info->footer_text ||
+                                  ctrl == dialog_info->footer_icon ||
+                                  ((dialog_info->taskconfig->dwFlags & TDF_EXPAND_FOOTER_AREA) && ctrl == dialog_info->expanded_info));
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, (ctrl == dialog_info->main_instruction) ?
+                             (mui_is_gnome_style() ? MUI_TEXT_PRIMARY : RGB(0, 51, 153)) : MUI_TEXT_PRIMARY);
+                SetBkColor(hdc, in_footer ? MUI_SURFACE_APP : MUI_SURFACE_CARD);
+                return (INT_PTR)(in_footer ? dialog_info->br_footer : dialog_info->br_card);
+            }
+            return FALSE;
+        case WM_CTLCOLORBTN:
+            if (dialog_info)
+            {
+                HDC hdc = (HDC)wParam;
+                HWND ctrl = (HWND)lParam;
+                INT i;
+                BOOL is_cmdlink = FALSE;
+                for (i = 0; i < dialog_info->command_link_count; i++)
+                    if (dialog_info->command_links[i] == ctrl) is_cmdlink = TRUE;
+                SetBkColor(hdc, is_cmdlink ? MUI_SURFACE_CARD : MUI_SURFACE_APP);
+                return (INT_PTR)(is_cmdlink ? dialog_info->br_card : dialog_info->br_footer);
+            }
+            return FALSE;
         case WM_INITDIALOG:
             dialog_info = (struct taskdialog_info *)lParam;
 

@@ -134,6 +134,10 @@
 #define IDS_D2D_AA_MSAA                 1112
 #define IDS_D2D_AA_BOTH                 1113
 #define IDS_D2D_AA_OFF                  1114
+#define IDC_DISPLAY_BACKEND             1115
+#define IDS_DISPLAY_WAYLAND             1116
+#define IDS_DISPLAY_AUTO                1117
+#define IDS_DISPLAY_X11                 1118
 
 /* applications tab */
 #define IDC_APP_LISTVIEW                1200
@@ -190,6 +194,9 @@
 #define IDS_FILEDIALOG_NATIVE           1423
 #define IDS_FILEDIALOG_AUTO             1424
 #define IDS_FILEDIALOG_WINE             1425
+#define IDC_UI_STYLE_COMBO              1426
+#define IDS_UISTYLE_WIN10               1427
+#define IDS_UISTYLE_GNOME               1428
 
 #define IDC_SYSPARAMS_BUTTON            8400
 #define IDC_SYSPARAMS_BUTTON_TEXT       8401
@@ -232,3 +239,12 @@
 #define IDC_ABT_TITLE_TEXT           8436
 #define IDC_ABT_WEB_LINK             8437
 #define IDC_ABT_LICENSE_TEXT         8438
+
+/* Desktop Settings Shell */
+#define IDC_APPLY_BTN                   8500
+#define IDS_BTN_OK                      8501
+#define IDS_BTN_CANCEL                  8502
+#define IDS_BTN_APPLY                   8503
+#define IDS_SCOPE_GLOBAL                8504
+#define IDS_SCOPE_APP                   8505
+#define WM_WINECFG_RESTYLE              (WM_APP + 0x55)

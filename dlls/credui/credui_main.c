@@ -30,6 +30,7 @@
 #include "commctrl.h"
 
 #include "credui_resources.h"
+#include "wine/modern_ui.h"
 
 #include "wine/debug.h"
 #include "wine/list.h"
@@ -139,6 +140,9 @@ struct cred_dialog_params
     DWORD dwFlags;
     HWND hwndBalloonTip;
     BOOL fBalloonTipActive;
+    HFONT hFont;
+    HBRUSH hbrCard;
+    HBRUSH hbrFooter;
 };
 
 static void CredDialogFillUsernameCombo(HWND hwndUsername, const struct cred_dialog_params *params)
@@ -375,10 +379,26 @@ static BOOL CredDialogInit(HWND hwndDlg, struct cred_dialog_params *params)
     HWND hwndPassword = GetDlgItem(hwndDlg, IDC_PASSWORD);
 
     SetWindowLongPtrW(hwndDlg, DWLP_USER, (LONG_PTR)params);
+    params->hFont = mui_create_font(GetDpiForWindow(hwndDlg), 95, FW_NORMAL);
+    params->hbrCard = CreateSolidBrush(MUI_SURFACE_CARD);
+    params->hbrFooter = CreateSolidBrush(MUI_SURFACE_APP);
+    mui_apply_font_tree(hwndDlg, params->hFont);
 
-    if (params->hbmBanner)
-        SendMessageW(GetDlgItem(hwndDlg, IDB_BANNER), STM_SETIMAGE,
-                     IMAGE_BITMAP, (LPARAM)params->hbmBanner);
+    {
+        HWND child = GetWindow(hwndDlg, GW_CHILD);
+        while (child)
+        {
+            if ((GetWindowLongW(child, GWL_STYLE) & SS_TYPEMASK) == SS_BITMAP)
+            {
+                if (params->hbmBanner)
+                    SendMessageW(child, STM_SETIMAGE, IMAGE_BITMAP, (LPARAM)params->hbmBanner);
+                else
+                    ShowWindow(child, SW_HIDE);
+                break;
+            }
+            child = GetWindow(child, GW_HWNDNEXT);
+        }
+    }
 
     if (params->pszMessageText)
         SetDlgItemTextW(hwndDlg, IDC_MESSAGE, params->pszMessageText);
@@ -542,11 +562,91 @@ static INT_PTR CALLBACK CredDialogProc(HWND hwndDlg, UINT uMsg, WPARAM wParam,
                 return TRUE;
             }
             return FALSE;
+        case WM_ERASEBKGND:
+        {
+            struct cred_dialog_params *params =
+                (struct cred_dialog_params *)GetWindowLongPtrW(hwndDlg, DWLP_USER);
+            if (params)
+            {
+                HDC hdc = (HDC)wParam;
+                RECT rc, top_rc, bot_rc, btn_rc, badge_rc;
+                int dpi = GetDpiForWindow(hwndDlg);
+                int pad = mui_scale(18, dpi);
+                HPEN pen, oldp;
+                GetClientRect(hwndDlg, &rc);
+                GetWindowRect(GetDlgItem(hwndDlg, IDCANCEL), &btn_rc);
+                MapWindowPoints(0, hwndDlg, (POINT *)&btn_rc, 2);
+                top_rc = rc;
+                top_rc.bottom = max(0, btn_rc.top - mui_scale(12, dpi));
+                bot_rc = rc;
+                bot_rc.top = top_rc.bottom;
+                FillRect(hdc, &top_rc, params->hbrCard);
+                FillRect(hdc, &bot_rc, params->hbrFooter);
+                pen = CreatePen(PS_SOLID, 1, MUI_BORDER_SUBTLE);
+                oldp = SelectObject(hdc, pen);
+                MoveToEx(hdc, rc.left, bot_rc.top, NULL);
+                LineTo(hdc, rc.right, bot_rc.top);
+                SelectObject(hdc, oldp);
+                DeleteObject(pen);
+                if (!params->hbmBanner)
+                {
+                    RECT msg_rc;
+                    HWND hmsg = GetDlgItem(hwndDlg, IDC_MESSAGE);
+                    int bsz2 = mui_scale(32, dpi);
+                    int bx = pad, by = pad;
+                    if (hmsg)
+                    {
+                        GetWindowRect(hmsg, &msg_rc);
+                        MapWindowPoints(0, hwndDlg, (POINT *)&msg_rc, 2);
+                        bx = max(mui_scale(14, dpi), (msg_rc.left - bsz2) / 2);
+                        by = max(mui_scale(14, dpi), msg_rc.top - mui_scale(2, dpi));
+                    }
+                    SetRect(&badge_rc, bx, by, bx + bsz2, by + bsz2);
+                    mui_draw_status_badge(hdc, &badge_rc, MUI_BADGE_SHIELD);
+                }
+                SetWindowLongPtrW(hwndDlg, DWLP_MSGRESULT, 1);
+                return TRUE;
+            }
+            return FALSE;
+        }
+        case WM_CTLCOLORSTATIC:
+        {
+            struct cred_dialog_params *params =
+                (struct cred_dialog_params *)GetWindowLongPtrW(hwndDlg, DWLP_USER);
+            if (params)
+            {
+                HWND ctrl = (HWND)lParam;
+                SetBkMode((HDC)wParam, TRANSPARENT);
+                SetTextColor((HDC)wParam, GetDlgCtrlID(ctrl) == IDC_MESSAGE ? MUI_TEXT_PRIMARY : MUI_TEXT_SECONDARY);
+                SetBkColor((HDC)wParam, MUI_SURFACE_CARD);
+                return (INT_PTR)params->hbrCard;
+            }
+            return FALSE;
+        }
+        case WM_CTLCOLORBTN:
+        {
+            struct cred_dialog_params *params =
+                (struct cred_dialog_params *)GetWindowLongPtrW(hwndDlg, DWLP_USER);
+            if (params)
+            {
+                HWND ctrl = (HWND)lParam;
+                BOOL is_save = (GetDlgCtrlID(ctrl) == IDC_SAVE);
+                SetBkColor((HDC)wParam, is_save ? MUI_SURFACE_CARD : MUI_SURFACE_APP);
+                return (INT_PTR)(is_save ? params->hbrCard : params->hbrFooter);
+            }
+            return FALSE;
+        }
         case WM_DESTROY:
         {
             struct cred_dialog_params *params =
                 (struct cred_dialog_params *)GetWindowLongPtrW(hwndDlg, DWLP_USER);
-            if (params->hwndBalloonTip) DestroyWindow(params->hwndBalloonTip);
+            if (params)
+            {
+                if (params->hwndBalloonTip) DestroyWindow(params->hwndBalloonTip);
+                if (params->hFont) DeleteObject(params->hFont);
+                if (params->hbrCard) DeleteObject(params->hbrCard);
+                if (params->hbrFooter) DeleteObject(params->hbrFooter);
+            }
             return TRUE;
         }
         default:

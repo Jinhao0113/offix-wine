@@ -231,6 +231,19 @@ static void init_appsheet(HWND dialog)
   WINE_TRACE("()\n");
 
   listview = GetDlgItem(dialog, IDC_APP_LISTVIEW);
+  {
+      LVCOLUMNW col;
+      RECT lv_rc;
+      GetClientRect(listview, &lv_rc);
+      memset(&col, 0, sizeof(col));
+      col.mask = LVCF_FMT | LVCF_WIDTH;
+      col.fmt = LVCFMT_LEFT;
+      col.cx = max(180, (int)(lv_rc.right - lv_rc.left - 6));
+      SendMessageW(listview, LVM_INSERTCOLUMNW, 0, (LPARAM)&col);
+      SendMessageW(listview, LVM_SETEXTENDEDLISTVIEWSTYLE,
+                   LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER,
+                   LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+  }
 
   /* we use the lparam field of the item so we can alter the presentation later and not change code
    * for instance, to use the tile view or to display the EXEs embedded 'display name' */

@@ -1,7 +1,8 @@
 /*
- * WineBoot resources
+ * WineBoot resources (Modernized UI)
  *
  * Copyright (C) 2007 Robert Shearman for CodeWeavers
+ * Copyright 2026 Offix Contributors
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -25,25 +26,25 @@
 
 LANGUAGE LANG_ENGLISH, SUBLANG_DEFAULT
 
-IDD_ENDTASK DIALOG  0, 0, 276, 79
+IDD_ENDTASK DIALOG  0, 0, 296, 108
 STYLE DS_MODALFRAME | DS_NOIDLEMSG | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Waiting for Program"
-FONT 8, "MS Shell Dlg"
+FONT 9, "MS Shell Dlg"
 BEGIN
-    DEFPUSHBUTTON   "Cancel",IDCANCEL,219,58,50,15
-    PUSHBUTTON      "Terminate Process",IDOK,136,58,76,15
     LTEXT           "A simulated log-off or shutdown is in progress, but this program isn't responding.\n\nIf you terminate the process you may lose all unsaved data.",
-                    IDC_STATIC,7,7,262,48
+                    IDC_STATIC, 44, 14, 238, 52
+    PUSHBUTTON      "Terminate Process", IDOK, 134, 80, 86, 18
+    DEFPUSHBUTTON   "Cancel", IDCANCEL, 226, 80, 56, 18
 END
 
-IDD_WAITDLG DIALOG 0, 0, 200, 50
-STYLE DS_MODALFRAME | DS_NOIDLEMSG | DS_CENTER | WS_POPUP | WS_DISABLED
+IDD_WAITDLG DIALOG 0, 0, 264, 72
+STYLE DS_NOIDLEMSG | DS_CENTER | WS_POPUP | WS_DISABLED
 CAPTION "Wine"
-FONT 8, "MS Shell Dlg"
+FONT 9, "MS Shell Dlg"
 BEGIN
-    ICON "", IDC_WAITICON, 3, 3, 32, 32
+    ICON "", IDC_WAITICON, 14, 14, 24, 24
     LTEXT "The Wine configuration in %s is being updated, please wait...",
-          IDC_WAITTEXT, 40, 5, 150, 40, SS_NOPREFIX | SS_EDITCONTROL
+          IDC_WAITTEXT, 46, 14, 204, 34, SS_NOPREFIX | SS_EDITCONTROL
 END
 
 /* @makedep: wineboot.manifest */

@@ -20640,3 +20640,33 @@ msgstr "智能切换 (仅无扩展控件时用原生)"
 
 msgid "Wine built-in dialog (classic fallback)"
 msgstr "Wine 内置窗口 (经典兼容)"
+
+msgid "Display backend"
+msgstr "显示后端"
+
+msgid "Display &backend:"
+msgstr "显示驱动(&B):"
+
+msgid "Wayland (native, recommended)"
+msgstr "Wayland (原生，推荐)"
+
+msgid "Auto (prefer Wayland, fallback to X11)"
+msgstr "自动 (优先 Wayland，回退 X11)"
+
+msgid "X11 / XWayland (legacy)"
+msgstr "X11 / XWayland (传统模式)"
+
+msgid "Compatibility"
+msgstr "兼容版本"
+
+msgid "&UI style:"
+msgstr "界面风格(&U):"
+
+msgid "Windows 10 (Classic desktop)"
+msgstr "Windows 10 (传统桌面)"
+
+msgid "GNOME (Linux desktop)"
+msgstr "GNOME (Linux 桌面)"
+
+msgid "Target: %s"
+msgstr "当前目标: %s"

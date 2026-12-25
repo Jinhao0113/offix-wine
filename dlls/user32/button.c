@@ -41,6 +41,7 @@
 
 #include "user_private.h"
 #include "controls.h"
+#include "wine/modern_ui.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(button);
@@ -725,85 +726,77 @@ static void BUTTON_DrawLabel(HWND hwnd, HDC hdc, UINT dtFlags, const RECT *rc)
 static void PB_Paint( HWND hwnd, HDC hDC, UINT action )
 {
     RECT     rc, r;
-    UINT     dtFlags, uState;
-    HPEN     hOldPen;
-    HBRUSH   hOldBrush;
+    UINT     dtFlags;
     INT      oldBkMode;
-    COLORREF oldTxtColor;
-    HFONT hFont;
-    LONG state = get_button_state( hwnd );
-    LONG style = GetWindowLongW( hwnd, GWL_STYLE );
-    BOOL pushedState = (state & BST_PUSHED);
-    HWND parent;
-    HRGN hrgn;
+    COLORREF oldTxtColor, fillTop, fillBot, borderCol, txtCol;
+    HFONT    hFont;
+    HBRUSH   bgBrush;
+    LONG     state = get_button_state( hwnd );
+    LONG     style = GetWindowLongW( hwnd, GWL_STYLE );
+    BOOL     pushedState = (state & BST_PUSHED) != 0;
+    BOOL     isDef = (get_button_type(style) == BS_DEFPUSHBUTTON);
+    BOOL     isDis = !IsWindowEnabled(hwnd);
+    int      dpi = GetDpiForWindow(hwnd);
+    HWND     parent;
+    HRGN     hrgn;
 
+    (void)action;
     GetClientRect( hwnd, &rc );
 
-    /* Send WM_CTLCOLOR to allow changing the font (the colors are fixed) */
     if ((hFont = get_button_font( hwnd ))) SelectObject( hDC, hFont );
     parent = GetParent(hwnd);
     if (!parent) parent = hwnd;
-    SendMessageW( parent, WM_CTLCOLORBTN, (WPARAM)hDC, (LPARAM)hwnd );
+    bgBrush = (HBRUSH)SendMessageW( parent, WM_CTLCOLORBTN, (WPARAM)hDC, (LPARAM)hwnd );
+    if (!bgBrush)
+        bgBrush = (HBRUSH)DefWindowProcW( parent, WM_CTLCOLORBTN, (WPARAM)hDC, (LPARAM)hwnd );
 
     hrgn = set_control_clipping( hDC, &rc );
-
-    hOldPen = SelectObject(hDC, SYSCOLOR_GetPen(COLOR_WINDOWFRAME));
-    hOldBrush = SelectObject(hDC,GetSysColorBrush(COLOR_BTNFACE));
     oldBkMode = SetBkMode(hDC, TRANSPARENT);
 
-    if (get_button_type(style) == BS_DEFPUSHBUTTON)
+    FillRect( hDC, &rc, bgBrush ? bgBrush : GetSysColorBrush(COLOR_BTNFACE) );
+
     {
-        if (action != ODA_FOCUS)
-            Rectangle(hDC, rc.left, rc.top, rc.right, rc.bottom);
-	InflateRect( &rc, -1, -1 );
+        BOOL gnome = mui_is_gnome_style();
+        float bw = 1.0f;
+        if (isDis)
+        {
+            fillTop = fillBot = MUI_SURFACE_DISABLED;
+            borderCol = gnome ? RGB(222, 222, 222) : RGB(191, 191, 191);
+            txtCol = MUI_TEXT_DISABLED;
+        }
+        else if (gnome)
+        {
+            if (pushedState)
+            { fillTop = fillBot = RGB(206, 206, 206); borderCol = RGB(184, 184, 184); txtCol = MUI_TEXT_PRIMARY; }
+            else if (isDef || (state & BST_CHECKED))
+            { fillTop = fillBot = MUI_ACCENT; borderCol = RGB(42, 117, 211); txtCol = RGB(255, 255, 255); }
+            else
+            { fillTop = fillBot = MUI_BTN_FACE; borderCol = (state & BST_FOCUS) ? MUI_ACCENT : MUI_BTN_BORDER; txtCol = MUI_TEXT_PRIMARY; }
+        }
+        else
+        {
+            if (pushedState)
+            { fillTop = fillBot = RGB(204, 228, 247); borderCol = RGB(0, 84, 153); txtCol = MUI_TEXT_PRIMARY; }
+            else if (isDef || (state & BST_CHECKED))
+            { fillTop = fillBot = RGB(225, 225, 225); borderCol = MUI_ACCENT; bw = 2.0f; txtCol = MUI_TEXT_PRIMARY; }
+            else
+            { fillTop = fillBot = RGB(225, 225, 225); borderCol = (state & BST_FOCUS) ? MUI_ACCENT : RGB(173, 173, 173); txtCol = MUI_TEXT_PRIMARY; }
+        }
+
+        mui_draw_round_rect( hDC, &rc, mui_ctrl_radius(dpi), fillTop, fillBot, 1.0f,
+                             borderCol, bw, 1.0f );
     }
 
-    /* completely skip the drawing if only focus has changed */
-    if (action == ODA_FOCUS) goto draw_focus;
-
-    uState = DFCS_BUTTONPUSH;
-
-    if (style & BS_FLAT)
-        uState |= DFCS_MONO;
-    else if (pushedState)
-    {
-	if (get_button_type(style) == BS_DEFPUSHBUTTON )
-	    uState |= DFCS_FLAT;
-	else
-	    uState |= DFCS_PUSHED;
-    }
-
-    if (state & (BST_CHECKED | BST_INDETERMINATE))
-        uState |= DFCS_CHECKED;
-
-    DrawFrameControl( hDC, &rc, DFC_BUTTON, uState );
-
-    /* draw button label */
     r = rc;
+    InflateRect( &r, -2, -2 );
     dtFlags = BUTTON_CalcLabelRect(hwnd, hDC, &r);
-
-    if (dtFlags == (UINT)-1L)
-       goto cleanup;
-
-    if (pushedState)
-       OffsetRect(&r, 1, 1);
-
-    oldTxtColor = SetTextColor( hDC, GetSysColor(COLOR_BTNTEXT) );
-
-    BUTTON_DrawLabel(hwnd, hDC, dtFlags, &r);
-
-    SetTextColor( hDC, oldTxtColor );
-
-draw_focus:
-    if (action == ODA_FOCUS || (state & BST_FOCUS))
+    if (dtFlags != (UINT)-1L)
     {
-        InflateRect( &rc, -2, -2 );
-        DrawFocusRect( hDC, &rc );
+        oldTxtColor = SetTextColor( hDC, txtCol );
+        BUTTON_DrawLabel(hwnd, hDC, dtFlags, &r);
+        SetTextColor( hDC, oldTxtColor );
     }
 
- cleanup:
-    SelectObject( hDC, hOldPen );
-    SelectObject( hDC, hOldBrush );
     SetBkMode(hDC, oldBkMode);
     SelectClipRgn( hDC, hrgn );
     if (hrgn) DeleteObject( hrgn );
@@ -823,6 +816,7 @@ static void CB_Paint( HWND hwnd, HDC hDC, UINT action )
     LONG state = get_button_state( hwnd );
     LONG style = GetWindowLongW( hwnd, GWL_STYLE );
     LONG ex_style = GetWindowLongW( hwnd, GWL_EXSTYLE );
+    int dpi = GetDpiForWindow( hwnd );
     HWND parent;
     HRGN hrgn;
 
@@ -835,18 +829,18 @@ static void CB_Paint( HWND hwnd, HDC hDC, UINT action )
     GetClientRect(hwnd, &client);
     rbox = rtext = client;
 
-    checkBoxWidth  = 12 * GetDpiForWindow( hwnd ) / 96 + 1;
-    checkBoxHeight = 12 * GetDpiForWindow( hwnd ) / 96 + 1;
+    checkBoxWidth  = mui_scale(15, dpi);
+    checkBoxHeight = checkBoxWidth;
 
     if ((hFont = get_button_font( hwnd ))) SelectObject( hDC, hFont );
     GetCharWidthW( hDC, '0', '0', &text_offset );
-    text_offset /= 2;
+    text_offset = max( text_offset / 2, mui_scale(6, dpi) );
 
     parent = GetParent(hwnd);
     if (!parent) parent = hwnd;
     hBrush = (HBRUSH)SendMessageW(parent, WM_CTLCOLORSTATIC,
 				  (WPARAM)hDC, (LPARAM)hwnd);
-    if (!hBrush) /* did the app forget to call defwindowproc ? */
+    if (!hBrush)
         hBrush = (HBRUSH)DefWindowProcW(parent, WM_CTLCOLORSTATIC,
 					(WPARAM)hDC, (LPARAM)hwnd );
     hrgn = set_control_clipping( hDC, &client );
@@ -862,82 +856,131 @@ static void CB_Paint( HWND hwnd, HDC hDC, UINT action )
         rbox.right = checkBoxWidth;
     }
 
-    /* Since WM_ERASEBKGND does nothing, first prepare background */
     if (action == ODA_SELECT) FillRect( hDC, &rbox, hBrush );
-    if (action == ODA_DRAWENTIRE) FillRect( hDC, &client, hBrush );
+    if (action == ODA_DRAWENTIRE || action == ODA_FOCUS) FillRect( hDC, &client, hBrush );
 
-    /* Draw label */
     client = rtext;
     dtFlags = BUTTON_CalcLabelRect(hwnd, hDC, &rtext);
-    
-    /* Only adjust rbox when rtext is valid */
     if (dtFlags != (UINT)-1L)
     {
 	rbox.top = rtext.top;
 	rbox.bottom = rtext.bottom;
     }
 
-    /* Draw the check-box bitmap */
-    if (action == ODA_DRAWENTIRE || action == ODA_SELECT)
+    delta = rbox.bottom - rbox.top - checkBoxHeight;
+    if ((style & BS_VCENTER) == BS_TOP)
     {
-	UINT flags;
-
-	if ((get_button_type(style) == BS_RADIOBUTTON) ||
-	    (get_button_type(style) == BS_AUTORADIOBUTTON)) flags = DFCS_BUTTONRADIO;
-	else if (state & BST_INDETERMINATE) flags = DFCS_BUTTON3STATE;
-	else flags = DFCS_BUTTONCHECK;
-
-	if (state & (BST_CHECKED | BST_INDETERMINATE)) flags |= DFCS_CHECKED;
-	if (state & BST_PUSHED) flags |= DFCS_PUSHED;
-
-	if (style & WS_DISABLED) flags |= DFCS_INACTIVE;
-
-	/* rbox must have the correct height */
-	delta = rbox.bottom - rbox.top - checkBoxHeight;
-	
-	if ((style & BS_VCENTER) == BS_TOP) {
-	    if (delta > 0) {
-		rbox.bottom = rbox.top + checkBoxHeight;
-	    } else { 
-		rbox.top -= -delta/2 + 1;
-		rbox.bottom = rbox.top + checkBoxHeight;
-	    }
-	} else if ((style & BS_VCENTER) == BS_BOTTOM) {
-	    if (delta > 0) {
-		rbox.top = rbox.bottom - checkBoxHeight;
-	    } else {
-		rbox.bottom += -delta/2 + 1;
-		rbox.top = rbox.bottom - checkBoxHeight;
-	    }
-	} else { /* Default */
-	    if (delta > 0) {
-		int ofs = (delta / 2);
-		rbox.bottom -= ofs + 1;
-		rbox.top = rbox.bottom - checkBoxHeight;
-	    } else if (delta < 0) {
-		int ofs = (-delta / 2);
-		rbox.top -= ofs + 1;
-		rbox.bottom = rbox.top + checkBoxHeight;
-	    }
-	}
-
-	DrawFrameControl( hDC, &rbox, DFC_BUTTON, flags );
+        if (delta > 0) rbox.bottom = rbox.top + checkBoxHeight;
+        else { rbox.top -= -delta/2 + 1; rbox.bottom = rbox.top + checkBoxHeight; }
+    }
+    else if ((style & BS_VCENTER) == BS_BOTTOM)
+    {
+        if (delta > 0) rbox.top = rbox.bottom - checkBoxHeight;
+        else { rbox.bottom += -delta/2 + 1; rbox.top = rbox.bottom - checkBoxHeight; }
+    }
+    else
+    {
+        if (delta > 0) { rbox.bottom -= (delta / 2) + 1; rbox.top = rbox.bottom - checkBoxHeight; }
+        else if (delta < 0) { rbox.top -= (-delta / 2) + 1; rbox.bottom = rbox.top + checkBoxHeight; }
     }
 
-    if (dtFlags == (UINT)-1L) /* Noting to draw */
-	return;
-
-    if (action == ODA_DRAWENTIRE)
-	BUTTON_DrawLabel(hwnd, hDC, dtFlags, &rtext);
-
-    /* ... and focus */
-    if (action == ODA_FOCUS || (state & BST_FOCUS))
     {
-	rtext.left--;
-	rtext.right++;
-	IntersectRect(&rtext, &rtext, &client);
-	DrawFocusRect( hDC, &rtext );
+        MUI_CANVAS cv;
+        int bw = rbox.right - rbox.left, bh = rbox.bottom - rbox.top;
+        BOOL gnome   = mui_is_gnome_style();
+        BOOL is_radio = (get_button_type(style) == BS_RADIOBUTTON) || (get_button_type(style) == BS_AUTORADIOBUTTON);
+        BOOL checked = (state & BST_CHECKED) != 0;
+        BOOL mixed   = (state & BST_INDETERMINATE) != 0;
+        BOOL dis     = (style & WS_DISABLED) != 0;
+        BOOL pressed = (state & BST_PUSHED) != 0;
+
+        if (!is_radio && !gnome)
+        {
+            COLORREF fill = dis ? RGB(234, 234, 234) : (pressed ? RGB(204, 228, 247) : RGB(255, 255, 255));
+            COLORREF brd  = dis ? RGB(188, 188, 188) : ((state & BST_FOCUS) ? MUI_ACCENT : RGB(51, 51, 51));
+            mui_draw_round_rect(hDC, &rbox, 0.0f, fill, fill, 1.0f, brd, 1.0f, 1.0f);
+            if (checked && mui_canvas_begin(hDC, &cv, bw, bh))
+            {
+                COLORREF fg = dis ? RGB(131, 131, 131) : RGB(17, 17, 17);
+                float sw = max(1.45f, (float)min(bw, bh) * 0.115f);
+                mui_canvas_line(&cv, bw * 0.22f, bh * 0.52f, bw * 0.42f, bh * 0.72f, sw, fg, 1.0f);
+                mui_canvas_line(&cv, bw * 0.42f, bh * 0.72f, bw * 0.78f, bh * 0.28f, sw, fg, 1.0f);
+                mui_canvas_flush_and_end(hDC, &cv, rbox.left, rbox.top);
+            }
+            else if (mixed)
+            {
+                RECT inner = rbox;
+                int ins = max(3, min(bw, bh) / 4);
+                HBRUSH br = CreateSolidBrush(dis ? RGB(160, 160, 160) : MUI_ACCENT);
+                InflateRect(&inner, -ins, -ins);
+                FillRect(hDC, &inner, br);
+                DeleteObject(br);
+            }
+        }
+        else if (mui_canvas_begin(hDC, &cv, bw, bh))
+        {
+            if (is_radio)
+            {
+                float s = (float)min(bw, bh);
+                if (!gnome)
+                {
+                    COLORREF fill = dis ? RGB(234, 234, 234) : (pressed ? RGB(204, 228, 247) : RGB(255, 255, 255));
+                    COLORREF brd  = dis ? RGB(188, 188, 188) : ((state & BST_FOCUS) ? MUI_ACCENT : RGB(51, 51, 51));
+                    mui_canvas_circle(&cv, 0.5f * bw, 0.5f * bh, s * 0.46f, fill, fill, 1.0f, brd, 1.15f, 1.0f);
+                    if (checked)
+                    {
+                        COLORREF dot = dis ? RGB(131, 131, 131) : RGB(17, 17, 17);
+                        mui_canvas_circle(&cv, 0.5f * bw, 0.5f * bh, s * 0.23f, dot, dot, 1.0f, 0, 0.0f, 0.0f);
+                    }
+                }
+                else if (checked)
+                {
+                    COLORREF col = dis ? RGB(196, 196, 196) : (pressed ? MUI_ACCENT_PRESSED : MUI_ACCENT);
+                    mui_canvas_circle(&cv, 0.5f * bw, 0.5f * bh, s * 0.46f, col, col, 1.0f, 0, 0.0f, 0.0f);
+                    mui_canvas_circle(&cv, 0.5f * bw, 0.5f * bh, s * 0.20f, RGB(255,255,255), RGB(255,255,255), 1.0f, 0, 0.0f, 0.0f);
+                }
+                else
+                {
+                    COLORREF brd = dis ? MUI_BORDER_SUBTLE : ((state & BST_FOCUS) ? MUI_ACCENT : RGB(174, 174, 178));
+                    mui_canvas_circle(&cv, 0.5f * bw, 0.5f * bh, s * 0.46f,
+                                      dis ? MUI_SURFACE_DISABLED : MUI_SURFACE_CARD,
+                                      dis ? MUI_SURFACE_DISABLED : MUI_SURFACE_CARD, 1.0f, brd, 1.15f, 1.0f);
+                }
+            }
+            else
+            {
+                COLORREF fc, bc;
+                if (checked || mixed)
+                {
+                    fc = dis ? RGB(196, 196, 196) : (pressed ? MUI_ACCENT_PRESSED : MUI_ACCENT);
+                    bc = fc;
+                }
+                else
+                {
+                    fc = dis ? MUI_SURFACE_DISABLED : MUI_SURFACE_CARD;
+                    bc = dis ? MUI_BORDER_SUBTLE : ((state & BST_FOCUS) ? MUI_ACCENT : RGB(174, 174, 178));
+                }
+                mui_canvas_round_rect_grad(&cv, 0.0f, 0.0f, (float)bw, (float)bh,
+                                           (float)min(bw, bh) * 0.22f, fc, fc, 1.0f, bc, 1.1f, 1.0f);
+                if (checked)
+                {
+                    float sw = max(1.5f, (float)min(bw, bh) * 0.125f);
+                    mui_canvas_line(&cv, bw * 0.26f, bh * 0.52f, bw * 0.44f, bh * 0.70f, sw, RGB(255,255,255), 1.0f);
+                    mui_canvas_line(&cv, bw * 0.44f, bh * 0.70f, bw * 0.75f, bh * 0.32f, sw, RGB(255,255,255), 1.0f);
+                }
+                else if (mixed)
+                {
+                    float sw = max(1.5f, (float)min(bw, bh) * 0.13f);
+                    mui_canvas_line(&cv, bw * 0.26f, bh * 0.50f, bw * 0.74f, bh * 0.50f, sw, RGB(255,255,255), 1.0f);
+                }
+            }
+            mui_canvas_flush_and_end(hDC, &cv, rbox.left, rbox.top);
+        }
     }
+
+    if (dtFlags != (UINT)-1L && (action == ODA_DRAWENTIRE || action == ODA_FOCUS))
+        BUTTON_DrawLabel(hwnd, hDC, dtFlags, &rtext);
+
     SelectClipRgn( hDC, hrgn );
     if (hrgn) DeleteObject( hrgn );
 }
@@ -994,7 +1037,10 @@ static void GB_Paint( HWND hwnd, HDC hDC, UINT action )
 
     GetTextMetricsW (hDC, &tm);
     rcFrame.top += (tm.tmHeight / 2) - 1;
-    DrawEdge (hDC, &rcFrame, EDGE_ETCHED, BF_RECT | ((style & BS_FLAT) ? BF_FLAT : 0));
+    (void)style;
+    mui_draw_round_rect( hDC, &rcFrame, mui_card_radius(GetDpiForWindow(hwnd)),
+                         MUI_SURFACE_CARD, MUI_SURFACE_CARD, 0.0f,
+                         MUI_BORDER_SUBTLE, 1.0f, 1.0f );
 
     InflateRect(&rc, -7, 1);
     dtFlags = BUTTON_CalcLabelRect(hwnd, hDC, &rc);

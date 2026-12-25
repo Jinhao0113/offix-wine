@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include "user_private.h"
 #include "controls.h"
+#include "wine/modern_ui.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(combo);
@@ -566,22 +567,42 @@ static LRESULT COMBO_Create( HWND hwnd, LPHEADCOMBO lphc, HWND hwndParent, LONG 
  */
 static void CBPaintButton(HEADCOMBO *lphc, HDC hdc)
 {
-    UINT buttonState = DFCS_SCROLLCOMBOBOX;
+    int dpi;
+    BOOL dis, pushed;
+    RECT bg_rc;
+    HBRUSH br;
 
     if (IsRectEmpty(&lphc->buttonRect))
         return;
 
-    if( lphc->wState & CBF_NOREDRAW )
-      return;
+    if (lphc->wState & CBF_NOREDRAW)
+        return;
 
+    dpi = GetDpiForWindow(lphc->self);
+    dis = CB_DISABLED(lphc);
+    pushed = (lphc->wState & CBF_BUTTONDOWN) != 0;
 
-    if (lphc->wState & CBF_BUTTONDOWN)
-	buttonState |= DFCS_PUSHED;
+    bg_rc = lphc->buttonRect;
+    if (bg_rc.right - bg_rc.left > 2 && bg_rc.bottom - bg_rc.top > 4)
+    {
+        bg_rc.top += 1;
+        bg_rc.bottom -= 1;
+        bg_rc.right -= 1;
+    }
+    br = CreateSolidBrush(dis ? MUI_SURFACE_SUBTLE : (pushed ? MUI_SURFACE_PRESSED : MUI_SURFACE_CARD));
+    FillRect(hdc, &bg_rc, br);
+    DeleteObject(br);
 
-    if (CB_DISABLED(lphc))
-	buttonState |= DFCS_INACTIVE;
-
-    DrawFrameControl(hdc, &lphc->buttonRect, DFC_SCROLL, buttonState);
+    if (pushed)
+    {
+        RECT pill = bg_rc;
+        InflateRect(&pill, -1, -1);
+        mui_draw_round_rect(hdc, &pill, mui_is_gnome_style() ? (float)mui_scale(4, dpi) : 0.0f,
+                            MUI_SURFACE_HOVER, MUI_SURFACE_PRESSED, 1.0f, 0, 0.0f, 0.0f);
+    }
+    mui_draw_chevron(hdc, &lphc->buttonRect, 0,
+                     dis ? MUI_TEXT_DISABLED : MUI_TEXT_PRIMARY,
+                     max(1.25f, (float)mui_scale(13, dpi) * 0.1f));
 }
 
 /***********************************************************************
@@ -720,22 +741,19 @@ static void CBPaintText(
      {
        if ( (lphc->wState & CBF_FOCUSED) &&
 	    !(lphc->wState & CBF_DROPPED) ) {
-
-	   /* highlight */
-	   FillRect( hdc, &rectEdit, GetSysColorBrush(COLOR_HIGHLIGHT) );
-	   SetBkColor( hdc, GetSysColor( COLOR_HIGHLIGHT ) );
-	   SetTextColor( hdc, GetSysColor( COLOR_HIGHLIGHTTEXT ) );
+	   HBRUSH sel_br = CreateSolidBrush( MUI_ACCENT_SOFT_HOVER );
+	   FillRect( hdc, &rectEdit, sel_br );
+	   DeleteObject( sel_br );
+	   SetBkColor( hdc, MUI_ACCENT_SOFT_HOVER );
+	   SetTextColor( hdc, MUI_TEXT_PRIMARY );
        }
 
        ExtTextOutW( hdc,
-		    rectEdit.left + 1,
+		    rectEdit.left + 2,
 		    rectEdit.top + 1,
 		    ETO_OPAQUE | ETO_CLIPPED,
 		    &rectEdit,
 		    pText ? pText : L"" , size, NULL );
-
-       if(lphc->wState & CBF_FOCUSED && !(lphc->wState & CBF_DROPPED))
-	 DrawFocusRect( hdc, &rectEdit );
      }
 
      if( hPrevFont )
@@ -756,6 +774,11 @@ static void CBPaintText(
 static void CBPaintBorder(const HEADCOMBO *lphc, HDC hdc)
 {
   RECT clientRect;
+  int dpi = GetDpiForWindow(lphc->self);
+  BOOL dis = CB_DISABLED(lphc);
+  BOOL focused = (lphc->wState & (CBF_FOCUSED | CBF_DROPPED)) != 0;
+  COLORREF fill = dis ? MUI_SURFACE_SUBTLE : MUI_SURFACE_CARD;
+  COLORREF brd  = dis ? MUI_BORDER_SUBTLE : (focused ? MUI_ACCENT : MUI_BORDER_INPUT);
 
   if (CB_GETTYPE(lphc) != CBS_SIMPLE)
   {
@@ -769,7 +792,8 @@ static void CBPaintBorder(const HEADCOMBO *lphc, HDC hdc)
     InflateRect(&clientRect, COMBO_XBORDERSIZE(), COMBO_YBORDERSIZE());
   }
 
-  DrawEdge(hdc, &clientRect, EDGE_SUNKEN, BF_RECT);
+  mui_draw_round_rect(hdc, &clientRect, mui_ctrl_radius(dpi), fill, fill, 1.0f,
+                      brd, (mui_is_gnome_style() && focused) ? 1.5f : 1.0f, 1.0f);
 }
 
 /***********************************************************************

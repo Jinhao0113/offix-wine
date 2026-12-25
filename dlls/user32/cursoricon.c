@@ -2189,6 +2189,169 @@ HANDLE WINAPI LoadImageW( HINSTANCE hinst, LPCWSTR name, UINT type,
 }
 
 
+/* Area-weighted premultiplied-alpha resampling for 32-bpp ARGB icons so downscaling (e.g. 32->16)
+ * preserves smooth 8-bit alpha anti-aliasing instead of dropping to a 1-bit StretchBlt mask. */
+static BOOL resample_argb32_icon( HBITMAP src_color, int src_w, int src_h, int dst_w, int dst_h,
+                                  HBITMAP *out_color, HBITMAP *out_mask )
+{
+    BITMAP bm;
+    BITMAPINFO bmi;
+    HDC hdc;
+    DWORD *src_bits = NULL, *dst_bits = NULL;
+    BYTE *mask_bits = NULL;
+    HBITMAP dst_color = 0, dst_mask = 0;
+    BOOL has_alpha = FALSE;
+    int mask_stride, i, dx, dy;
+
+    if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return FALSE;
+    if (!GetObjectW( src_color, sizeof(bm), &bm ) || bm.bmBitsPixel != 32) return FALSE;
+
+    src_bits = HeapAlloc( GetProcessHeap(), 0, (size_t)src_w * (size_t)src_h * sizeof(DWORD) );
+    if (!src_bits) return FALSE;
+
+    memset( &bmi, 0, sizeof(bmi) );
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = src_w;
+    bmi.bmiHeader.biHeight      = -src_h;
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    hdc = CreateCompatibleDC( 0 );
+    if (!hdc || !GetDIBits( hdc, src_color, 0, src_h, src_bits, &bmi, DIB_RGB_COLORS ))
+    {
+        if (hdc) DeleteDC( hdc );
+        HeapFree( GetProcessHeap(), 0, src_bits );
+        return FALSE;
+    }
+
+    for (i = 0; i < src_w * src_h; i++)
+    {
+        if (src_bits[i] >> 24) { has_alpha = TRUE; break; }
+    }
+    if (!has_alpha)
+    {
+        DeleteDC( hdc );
+        HeapFree( GetProcessHeap(), 0, src_bits );
+        return FALSE;
+    }
+
+    bmi.bmiHeader.biWidth  = dst_w;
+    bmi.bmiHeader.biHeight = -dst_h;
+    dst_color = CreateDIBSection( hdc, &bmi, DIB_RGB_COLORS, (void **)&dst_bits, NULL, 0 );
+    DeleteDC( hdc );
+    if (!dst_color || !dst_bits)
+    {
+        if (dst_color) DeleteObject( dst_color );
+        HeapFree( GetProcessHeap(), 0, src_bits );
+        return FALSE;
+    }
+
+    mask_stride = (((dst_w + 15) >> 4) << 1);
+    mask_bits = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, (size_t)mask_stride * (size_t)dst_h );
+    if (!mask_bits)
+    {
+        DeleteObject( dst_color );
+        HeapFree( GetProcessHeap(), 0, src_bits );
+        return FALSE;
+    }
+
+    {
+        float scale_x = (float)src_w / (float)dst_w;
+        float scale_y = (float)src_h / (float)dst_h;
+        float span_x  = scale_x >= 1.0f ? scale_x : 1.0f;
+        float span_y  = scale_y >= 1.0f ? scale_y : 1.0f;
+
+        for (dy = 0; dy < dst_h; dy++)
+        {
+            float cy_s = ((float)dy + 0.5f) * scale_y;
+            float sy0  = cy_s - 0.5f * span_y;
+            float sy1  = cy_s + 0.5f * span_y;
+            int iy0    = (int)sy0;
+            int iy1    = (int)(sy1 + 0.9999f);
+            DWORD *drow = dst_bits + (size_t)dy * (size_t)dst_w;
+            BYTE  *mrow = mask_bits + (size_t)dy * (size_t)mask_stride;
+
+            if (iy0 < 0) iy0 = 0;
+            if (iy1 > src_h) iy1 = src_h;
+
+            for (dx = 0; dx < dst_w; dx++)
+            {
+                float cx_s = ((float)dx + 0.5f) * scale_x;
+                float sx0  = cx_s - 0.5f * span_x;
+                float sx1  = cx_s + 0.5f * span_x;
+                int ix0    = (int)sx0;
+                int ix1    = (int)(sx1 + 0.9999f);
+                float sum_w = 0.0f, sum_a = 0.0f, sum_r = 0.0f, sum_g = 0.0f, sum_b = 0.0f;
+                int sx, sy;
+
+                if (ix0 < 0) ix0 = 0;
+                if (ix1 > src_w) ix1 = src_w;
+
+                for (sy = iy0; sy < iy1; sy++)
+                {
+                    float oy0 = sy0 > (float)sy ? sy0 : (float)sy;
+                    float oy1 = sy1 < (float)(sy + 1) ? sy1 : (float)(sy + 1);
+                    float wy  = oy1 - oy0;
+                    const DWORD *srow;
+                    if (wy <= 0.0f) continue;
+                    srow = src_bits + (size_t)sy * (size_t)src_w;
+                    for (sx = ix0; sx < ix1; sx++)
+                    {
+                        float ox0 = sx0 > (float)sx ? sx0 : (float)sx;
+                        float ox1 = sx1 < (float)(sx + 1) ? sx1 : (float)(sx + 1);
+                        float w   = (ox1 - ox0) * wy;
+                        DWORD p, pa;
+                        float fa;
+                        if (w <= 0.0f) continue;
+                        p  = srow[sx];
+                        pa = p >> 24;
+                        fa = (float)pa * (1.0f / 255.0f);
+                        sum_w += w;
+                        sum_a += w * (float)pa;
+                        sum_r += w * (float)((p >> 16) & 0xff) * fa;
+                        sum_g += w * (float)((p >> 8)  & 0xff) * fa;
+                        sum_b += w * (float)(p & 0xff) * fa;
+                    }
+                }
+
+                if (sum_w > 0.0f && sum_a > 0.5f * sum_w)
+                {
+                    float out_af = sum_a / sum_w;
+                    DWORD out_a  = (DWORD)(out_af + 0.5f);
+                    float inv_a  = 255.0f / sum_a;
+                    DWORD out_r  = (DWORD)(sum_r * inv_a + 0.5f);
+                    DWORD out_g  = (DWORD)(sum_g * inv_a + 0.5f);
+                    DWORD out_b  = (DWORD)(sum_b * inv_a + 0.5f);
+                    if (out_a > 255) out_a = 255;
+                    if (out_r > 255) out_r = 255;
+                    if (out_g > 255) out_g = 255;
+                    if (out_b > 255) out_b = 255;
+                    drow[dx] = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
+                }
+                else
+                {
+                    drow[dx] = 0;
+                    mrow[dx >> 3] |= (BYTE)(0x80u >> (dx & 7));
+                }
+            }
+        }
+    }
+
+    dst_mask = CreateBitmap( dst_w, dst_h, 1, 1, mask_bits );
+    HeapFree( GetProcessHeap(), 0, mask_bits );
+    HeapFree( GetProcessHeap(), 0, src_bits );
+    if (!dst_mask)
+    {
+        DeleteObject( dst_color );
+        return FALSE;
+    }
+
+    *out_color = dst_color;
+    *out_mask  = dst_mask;
+    return TRUE;
+}
+
 /* StretchBlt from src to dest; helper for CopyImage(). */
 static void stretch_bitmap( HBITMAP dst, HBITMAP src, int dst_width, int dst_height, int src_width, int src_height )
 {
@@ -2415,14 +2578,28 @@ HANDLE WINAPI CopyImage( HANDLE hnd, UINT type, INT desiredx,
             if (icon_info.szModName[0] && (flags & LR_COPYFROMRESOURCE) &&
                 (module = GetModuleHandleW( icon_info.szModName )))
             {
-                const WCHAR *res = icon_info.szResName[0] ? icon_info.szResName
+                const WCHAR *res_id = icon_info.szResName[0] ? icon_info.szResName
                     : MAKEINTRESOURCEW( icon_info.wResID );
-                resource_icon = CURSORICON_Load( module, res, desiredx, desiredy, depth,
+                resource_icon = CURSORICON_Load( module, res_id, desiredx, desiredy, depth,
                                                  !icon_info.fIcon, flags );
-                DeleteObject( icon_info.hbmColor );
-                DeleteObject( icon_info.hbmMask );
-                NtUserGetIconSize( resource_icon, 0, &width, &height );
-                if (!GetIconInfoExW( resource_icon, &icon_info )) return 0;
+                if (resource_icon)
+                {
+                    ICONINFOEXW res_info = { .cbSize = sizeof(res_info) };
+                    if (GetIconInfoExW( resource_icon, &res_info ))
+                    {
+                        DeleteObject( icon_info.hbmColor );
+                        DeleteObject( icon_info.hbmMask );
+                        icon_info = res_info;
+                        NtUserGetIconSize( resource_icon, 0, &width, &height );
+                    }
+                    else
+                    {
+                        DestroyIcon( resource_icon );
+                        resource_icon = 0;
+                        NtUserGetIconSize( hnd, 0, &width, &height );
+                    }
+                }
+                else NtUserGetIconSize( hnd, 0, &width, &height );
             }
             else NtUserGetIconSize( hnd, 0, &width, &height );
             height /= 2;
@@ -2450,7 +2627,13 @@ HANDLE WINAPI CopyImage( HANDLE hnd, UINT type, INT desiredx,
             }
             else
             {
-                if (icon_info.hbmColor)
+                if (icon_info.hbmColor &&
+                    resample_argb32_icon( icon_info.hbmColor, width, height, desiredx, desiredy,
+                                          &info.hbmColor, &info.hbmMask ))
+                {
+                    /* Smooth 32-bpp alpha-resampled bitmaps populated in info */
+                }
+                else if (icon_info.hbmColor)
                 {
                     if (!(info.hbmColor = create_color_bitmap( desiredx, desiredy )))
                     {

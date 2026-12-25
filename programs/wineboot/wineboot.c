@@ -80,6 +80,7 @@
 #include <wininet.h>
 #include <newdev.h>
 #include "resource.h"
+#include "wine/modern_ui.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(wineboot);
 
@@ -1517,50 +1518,228 @@ static BOOL start_services_process(void)
     return TRUE;
 }
 
-static void set_wait_dialog_text( HWND hwnd, HWND text, const WCHAR *string )
-{
-    RECT win_rect, old_rect, new_rect;
-    HDC hdc = GetDC( text );
+#define WAITDLG_TIMER_ID 0x5742
 
-    GetClientRect( text, &old_rect );
-    new_rect = old_rect;
-    SelectObject( hdc, (HFONT)SendMessageW( text, WM_GETFONT, 0, 0 ));
-    DrawTextW( hdc, string, -1, &new_rect, DT_CALCRECT | DT_EDITCONTROL | DT_WORDBREAK | DT_NOPREFIX );
+struct wait_dlg_ctx
+{
+    HFONT font;
+    HBRUSH br_card;
+    int phase;
+    RECT badge_rc;
+    RECT bar_rc;
+};
+
+static void layout_wait_dialog( HWND hwnd, struct wait_dlg_ctx *ctx, const WCHAR *string )
+{
+    HWND text = GetDlgItem( hwnd, IDC_WAITTEXT );
+    BOOL gnome = mui_is_gnome_style();
+    int dpi = GetDpiForWindow( hwnd );
+    int pad_x = mui_scale( 18, dpi );
+    int pad_y = mui_scale( 16, dpi );
+    int badge_sz = mui_scale( 32, dpi );
+    int gap_x = mui_scale( 14, dpi );
+    int gap_y = mui_scale( 14, dpi );
+    int bar_h = mui_scale( gnome ? 6 : 12, dpi );
+    RECT client_rc, calc_rc, win_rc, adj_rc;
+    int client_w, text_w, text_h, content_h, needed_h, win_w, win_h;
+    HFONT old_font = NULL;
+    HDC hdc;
+
+    GetClientRect( hwnd, &client_rc );
+    client_w = max( mui_scale( 320, dpi ), client_rc.right - client_rc.left );
+    text_w = max( mui_scale( 140, dpi ), client_w - (pad_x * 2 + badge_sz + gap_x) );
+
+    SetRect( &calc_rc, 0, 0, text_w, 0 );
+    hdc = GetDC( text );
+    if (ctx && ctx->font)
+        old_font = SelectObject( hdc, ctx->font );
+    else
+        old_font = SelectObject( hdc, (HFONT)SendMessageW( text, WM_GETFONT, 0, 0 ) );
+    DrawTextW( hdc, string, -1, &calc_rc, DT_CALCRECT | DT_EDITCONTROL | DT_WORDBREAK | DT_NOPREFIX );
+    if (old_font) SelectObject( hdc, old_font );
     ReleaseDC( text, hdc );
-    if (new_rect.bottom > old_rect.bottom)
-    {
-        GetWindowRect( hwnd, &win_rect );
-        win_rect.bottom += new_rect.bottom - old_rect.bottom;
-        SetWindowPos( hwnd, 0, 0, 0, win_rect.right - win_rect.left, win_rect.bottom - win_rect.top,
-                      SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER );
-        SetWindowPos( text, 0, 0, 0, new_rect.right, new_rect.bottom,
-                      SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER );
-    }
+
+    text_h = max( mui_scale( 18, dpi ), calc_rc.bottom - calc_rc.top );
+    content_h = max( badge_sz, text_h );
+    needed_h = pad_y + content_h + gap_y + bar_h + pad_y;
+
+    SetRect( &adj_rc, 0, 0, client_w, needed_h );
+    AdjustWindowRectEx( &adj_rc, GetWindowLongW( hwnd, GWL_STYLE ), FALSE,
+                        GetWindowLongW( hwnd, GWL_EXSTYLE ) );
+    win_w = adj_rc.right - adj_rc.left;
+    win_h = adj_rc.bottom - adj_rc.top;
+
+    GetWindowRect( hwnd, &win_rc );
+    SetWindowPos( hwnd, 0,
+                  win_rc.left + ((win_rc.right - win_rc.left) - win_w) / 2,
+                  win_rc.top  + ((win_rc.bottom - win_rc.top) - win_h) / 2,
+                  win_w, win_h, SWP_NOACTIVATE | SWP_NOZORDER );
+
+    SetWindowPos( text, 0,
+                  pad_x + badge_sz + gap_x,
+                  pad_y + (content_h - text_h) / 2,
+                  text_w, text_h, SWP_NOACTIVATE | SWP_NOZORDER );
     SendMessageW( text, WM_SETTEXT, 0, (LPARAM)string );
+
+    if (ctx)
+    {
+        int by = pad_y + (content_h - badge_sz) / 2;
+        SetRect( &ctx->badge_rc, pad_x, by, pad_x + badge_sz, by + badge_sz );
+        SetRect( &ctx->bar_rc, pad_x, pad_y + content_h + gap_y,
+                 client_w - pad_x, pad_y + content_h + gap_y + bar_h );
+    }
+}
+
+static void paint_wait_dialog_bar( HDC hdc, const RECT *bar_rc, int phase )
+{
+    MUI_CANVAS cv;
+    BOOL gnome = mui_is_gnome_style();
+    int bw = bar_rc->right - bar_rc->left;
+    int bh = bar_rc->bottom - bar_rc->top;
+    int i, total;
+    DWORD bg_px;
+
+    if (bw <= 8 || bh <= 2) return;
+    if (!mui_canvas_begin( hdc, &cv, bw, bh )) return;
+
+    bg_px = mui_pack_premul_argb( MUI_SURFACE_CARD, 1.0f );
+    total = bw * bh;
+    for (i = 0; i < total; i++)
+        cv.bits[i] = bg_px;
+
+    if (!gnome)
+    {
+        float seg = max( 16.0f, (float)bw * 0.28f );
+        float ph  = (float)(phase % 1000) / 1000.0f;
+        float x0  = ph * ((float)(bw - 2) + seg) - seg;
+        float fx0 = max( 1.0f, 1.0f + x0 );
+        float fx1 = min( (float)(bw - 1), 1.0f + x0 + seg );
+        mui_canvas_round_rect_grad( &cv, 0.0f, 0.0f, (float)bw, (float)bh, 0.0f,
+                                    RGB(230, 230, 230), RGB(230, 230, 230), 1.0f,
+                                    RGB(188, 188, 188), 1.0f, 1.0f );
+        if (fx1 > fx0)
+            mui_canvas_round_rect_grad( &cv, fx0, 1.0f, fx1, (float)(bh - 1), 0.0f,
+                                        MUI_PROGRESS_NORMAL, MUI_PROGRESS_NORMAL, 1.0f,
+                                        0, 0.0f, 0.0f );
+    }
+    else
+    {
+        float pr  = 0.5f * (float)bh;
+        float seg = (float)bw * 0.30f;
+        float ph  = (float)(phase % 1000) / 1000.0f;
+        float x0  = ph * ((float)bw + seg) - seg;
+        float fx0 = max( 0.0f, x0 );
+        float fx1 = min( (float)bw, x0 + seg );
+        mui_canvas_round_rect_grad( &cv, 0.0f, 0.0f, (float)bw, (float)bh, pr,
+                                    MUI_SURFACE_TRACK, MUI_SURFACE_TRACK, 1.0f, 0, 0.0f, 0.0f );
+        if (fx1 > fx0)
+            mui_canvas_round_rect_grad( &cv, fx0, 0.0f, fx1, (float)bh, pr,
+                                        MUI_PROGRESS_NORMAL, MUI_PROGRESS_NORMAL, 1.0f, 0, 0.0f, 0.0f );
+    }
+
+    mui_canvas_flush_and_end( hdc, &cv, bar_rc->left, bar_rc->top );
+}
+
+static void paint_wait_dialog_card( HWND hwnd, HDC hdc, const struct wait_dlg_ctx *ctx )
+{
+    RECT rc, badge_rc, bar_rc;
+    int dpi = GetDpiForWindow( hwnd );
+
+    GetClientRect( hwnd, &rc );
+    FillRect( hdc, &rc, ctx && ctx->br_card ? ctx->br_card : GetStockObject(WHITE_BRUSH) );
+
+    if (ctx && ctx->badge_rc.right > ctx->badge_rc.left)
+    {
+        badge_rc = ctx->badge_rc;
+        bar_rc   = ctx->bar_rc;
+    }
+    else
+    {
+        int pad = mui_scale( 18, dpi );
+        int bsz = mui_scale( 32, dpi );
+        int bh  = mui_scale( mui_is_gnome_style() ? 6 : 12, dpi );
+        SetRect( &badge_rc, pad, pad, pad + bsz, pad + bsz );
+        SetRect( &bar_rc, pad, rc.bottom - pad - bh, rc.right - pad, rc.bottom - pad );
+    }
+
+    mui_draw_spinner( hdc, &badge_rc, ctx ? ctx->phase : 180, MUI_SURFACE_CARD );
+    paint_wait_dialog_bar( hdc, &bar_rc, ctx ? ctx->phase : 180 );
 }
 
 static INT_PTR CALLBACK wait_dlgproc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 {
+    struct wait_dlg_ctx *ctx = (struct wait_dlg_ctx *)GetWindowLongPtrW( hwnd, DWLP_USER );
+
     switch (msg)
     {
     case WM_INITDIALOG:
         {
-            DWORD len, icon_size;
-            RECT rect;
+            DWORD len;
             WCHAR *buffer, text[1024];
             const WCHAR *name = (WCHAR *)lp;
-            HICON icon;
+            int dpi = GetDpiForWindow( hwnd );
 
-            GetClientRect( GetDlgItem( hwnd, IDC_WAITICON ), &rect );
-            icon_size = min( rect.right, rect.bottom );
-            icon = LoadImageW( 0, (LPCWSTR)IDI_WINLOGO, IMAGE_ICON, icon_size, icon_size, LR_SHARED );
-            SendDlgItemMessageW( hwnd, IDC_WAITICON, STM_SETICON, (WPARAM)icon, 0 );
+            ctx = calloc( 1, sizeof(*ctx) );
+            if (ctx)
+            {
+                ctx->font = mui_create_font( dpi, 95, FW_NORMAL );
+                ctx->br_card = CreateSolidBrush( MUI_SURFACE_CARD );
+                ctx->phase = 180;
+                SetWindowLongPtrW( hwnd, DWLP_USER, (LONG_PTR)ctx );
+                mui_apply_font_tree( hwnd, ctx->font );
+            }
+            ShowWindow( GetDlgItem( hwnd, IDC_WAITICON ), SW_HIDE );
+
             SendDlgItemMessageW( hwnd, IDC_WAITTEXT, WM_GETTEXT, 1024, (LPARAM)text );
             len = lstrlenW(text) + lstrlenW(name) + 1;
             buffer = malloc( len * sizeof(WCHAR) );
             swprintf( buffer, len, text, name );
-            set_wait_dialog_text( hwnd, GetDlgItem( hwnd, IDC_WAITTEXT ), buffer );
+            layout_wait_dialog( hwnd, ctx, buffer );
             free( buffer );
+            SetTimer( hwnd, WAITDLG_TIMER_ID, 20, NULL );
+        }
+        break;
+
+    case WM_ERASEBKGND:
+        paint_wait_dialog_card( hwnd, (HDC)wp, ctx );
+        SetWindowLongPtrW( hwnd, DWLP_MSGRESULT, 1 );
+        return TRUE;
+
+    case WM_CTLCOLORSTATIC:
+        if (ctx)
+        {
+            SetTextColor( (HDC)wp, MUI_TEXT_PRIMARY );
+            SetBkColor( (HDC)wp, MUI_SURFACE_CARD );
+            SetBkMode( (HDC)wp, TRANSPARENT );
+            return (INT_PTR)ctx->br_card;
+        }
+        break;
+
+    case WM_TIMER:
+        if (wp == WAITDLG_TIMER_ID && ctx)
+        {
+            HDC hdc;
+            ctx->phase = (ctx->phase + 16) % 1000;
+            hdc = GetDC( hwnd );
+            if (hdc)
+            {
+                /* Offscreen-composited direct blit avoids any background erase flicker */
+                mui_draw_spinner( hdc, &ctx->badge_rc, ctx->phase, MUI_SURFACE_CARD );
+                paint_wait_dialog_bar( hdc, &ctx->bar_rc, ctx->phase );
+                ReleaseDC( hwnd, hdc );
+            }
+            return TRUE;
+        }
+        break;
+
+    case WM_DESTROY:
+        KillTimer( hwnd, WAITDLG_TIMER_ID );
+        if (ctx)
+        {
+            if (ctx->font) DeleteObject( ctx->font );
+            if (ctx->br_card) DeleteObject( ctx->br_card );
+            free( ctx );
+            SetWindowLongPtrW( hwnd, DWLP_USER, 0 );
         }
         break;
     }

@@ -1137,6 +1137,7 @@ SOURCES = \
 	wine/lsass.idl \
 	wine/mfinternal.idl \
 	wine/mmsystem16.h \
+	wine/modern_ui.h \
 	wine/mscvpdb.h \
 	wine/mssign.h \
 	wine/nsi.h \

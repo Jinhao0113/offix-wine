@@ -27,6 +27,7 @@
 #include "wine/debug.h"
 
 #include "resource.h"
+#include "wine/modern_ui.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(wineboot);
 
@@ -121,6 +122,9 @@ struct endtask_dlg_data
     struct window_info *win;
     BOOL cancelled;
     BOOL terminated;
+    HFONT font;
+    HBRUSH br_card;
+    HBRUSH br_footer;
 };
 
 static INT_PTR CALLBACK endtask_dlg_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
@@ -131,9 +135,80 @@ static INT_PTR CALLBACK endtask_dlg_proc( HWND hwnd, UINT msg, WPARAM wparam, LP
     switch (msg)
     {
     case WM_INITDIALOG:
+        data = (struct endtask_dlg_data *)lparam;
         SetWindowLongPtrW( hwnd, DWLP_USER, lparam );
+        data->font = mui_create_font( GetDpiForWindow( hwnd ), 95, FW_NORMAL );
+        data->br_card = CreateSolidBrush( MUI_SURFACE_CARD );
+        data->br_footer = CreateSolidBrush( MUI_SURFACE_APP );
+        mui_apply_font_tree( hwnd, data->font );
         ShowWindow( hwnd, SW_SHOWNORMAL );
         return TRUE;
+    case WM_ERASEBKGND:
+        data = (struct endtask_dlg_data *)GetWindowLongPtrW( hwnd, DWLP_USER );
+        if (data)
+        {
+            HDC hdc = (HDC)wparam;
+            RECT rc, top_rc, bot_rc, badge_rc, btn_rc, txt_rc;
+            HWND htxt = GetDlgItem( hwnd, IDC_STATIC );
+            int dpi = GetDpiForWindow( hwnd );
+            int pad = mui_scale( 18, dpi ), bsz = mui_scale( 32, dpi );
+            int bx = pad, by = pad;
+            HPEN pen, oldp;
+            GetClientRect( hwnd, &rc );
+            GetWindowRect( GetDlgItem( hwnd, IDCANCEL ), &btn_rc );
+            MapWindowPoints( 0, hwnd, (POINT *)&btn_rc, 2 );
+            if (htxt)
+            {
+                GetWindowRect( htxt, &txt_rc );
+                MapWindowPoints( 0, hwnd, (POINT *)&txt_rc, 2 );
+                bx = max( mui_scale( 14, dpi ), (txt_rc.left - bsz) / 2 );
+                by = max( mui_scale( 14, dpi ), txt_rc.top );
+            }
+            top_rc = rc;
+            top_rc.bottom = max( 0, btn_rc.top - mui_scale( 12, dpi ) );
+            bot_rc = rc;
+            bot_rc.top = top_rc.bottom;
+            FillRect( hdc, &top_rc, data->br_card );
+            FillRect( hdc, &bot_rc, data->br_footer );
+            pen = CreatePen( PS_SOLID, 1, MUI_BORDER_SUBTLE );
+            oldp = SelectObject( hdc, pen );
+            MoveToEx( hdc, rc.left, bot_rc.top, NULL );
+            LineTo( hdc, rc.right, bot_rc.top );
+            SelectObject( hdc, oldp );
+            DeleteObject( pen );
+            SetRect( &badge_rc, bx, by, bx + bsz, by + bsz );
+            mui_draw_status_badge( hdc, &badge_rc, MUI_BADGE_WARNING );
+            SetWindowLongPtrW( hwnd, DWLP_MSGRESULT, 1 );
+            return TRUE;
+        }
+        break;
+    case WM_CTLCOLORSTATIC:
+        data = (struct endtask_dlg_data *)GetWindowLongPtrW( hwnd, DWLP_USER );
+        if (data)
+        {
+            SetTextColor( (HDC)wparam, MUI_TEXT_PRIMARY );
+            SetBkColor( (HDC)wparam, MUI_SURFACE_CARD );
+            SetBkMode( (HDC)wparam, TRANSPARENT );
+            return (INT_PTR)data->br_card;
+        }
+        break;
+    case WM_CTLCOLORBTN:
+        data = (struct endtask_dlg_data *)GetWindowLongPtrW( hwnd, DWLP_USER );
+        if (data)
+        {
+            SetBkColor( (HDC)wparam, MUI_SURFACE_APP );
+            return (INT_PTR)data->br_footer;
+        }
+        break;
+    case WM_DESTROY:
+        data = (struct endtask_dlg_data *)GetWindowLongPtrW( hwnd, DWLP_USER );
+        if (data)
+        {
+            if (data->font) { DeleteObject( data->font ); data->font = 0; }
+            if (data->br_card) { DeleteObject( data->br_card ); data->br_card = 0; }
+            if (data->br_footer) { DeleteObject( data->br_footer ); data->br_footer = 0; }
+        }
+        break;
     case WM_COMMAND:
         data = (struct endtask_dlg_data *)GetWindowLongPtrW( hwnd, DWLP_USER );
         switch (wparam)

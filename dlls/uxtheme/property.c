@@ -29,7 +29,7 @@
 #include "vssym32.h"
 
 #include "msstyles.h"
-
+#include "wine/modern_ui.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(uxtheme);
@@ -58,10 +58,46 @@ HRESULT WINAPI GetThemeColor(HTHEME hTheme, int iPartId, int iStateId,
                              int iPropId, COLORREF *pColor)
 {
     PTHEME_PROPERTY tp;
+    PTHEME_CLASS tc = hTheme;
 
     TRACE("(%d, %d, %d)\n", iPartId, iStateId, iPropId);
     if(!hTheme)
         return E_HANDLE;
+
+    if (MSSTYLES_IsModernBuiltinTheme(tc) && iPropId == TMT_TEXTCOLOR && pColor)
+    {
+        BOOL gnome = mui_is_gnome_style();
+        if (!wcsicmp(tc->szClassName, L"Button") && iPartId == BP_PUSHBUTTON)
+        {
+            if (iStateId == PBS_DISABLED)
+                *pColor = MUI_TEXT_DISABLED;
+            else if (gnome && (iStateId == PBS_DEFAULTED || iStateId == PBS_DEFAULTED_ANIMATING))
+                *pColor = RGB(255, 255, 255);
+            else
+                *pColor = MUI_TEXT_PRIMARY;
+            return S_OK;
+        }
+        if (!wcsicmp(tc->szClassName, L"Button") && iPartId == BP_GROUPBOX)
+        {
+            *pColor = (iStateId == GBS_DISABLED) ? MUI_TEXT_DISABLED : MUI_TEXT_PRIMARY;
+            return S_OK;
+        }
+        if (!wcsicmp(tc->szClassName, L"Button") && iPartId == BP_COMMANDLINK)
+        {
+            *pColor = (iStateId == CMDLS_DISABLED) ? MUI_TEXT_DISABLED : MUI_TEXT_PRIMARY;
+            return S_OK;
+        }
+        if (!wcsicmp(tc->szClassName, L"Tab"))
+        {
+            if (iStateId == TIS_DISABLED)
+                *pColor = MUI_TEXT_DISABLED;
+            else if (iStateId == TIS_SELECTED)
+                *pColor = gnome ? MUI_ACCENT : MUI_TEXT_PRIMARY;
+            else
+                *pColor = MUI_TEXT_SECONDARY;
+            return S_OK;
+        }
+    }
 
     if(!(tp = MSSTYLES_FindProperty(hTheme, iPartId, iStateId, TMT_COLOR, iPropId)))
         return E_PROP_ID_UNSUPPORTED;
@@ -118,6 +154,7 @@ HRESULT WINAPI GetThemeFont(HTHEME hTheme, HDC hdc, int iPartId,
                             int iStateId, int iPropId, LOGFONTW *pFont)
 {
     PTHEME_PROPERTY tp;
+    HRESULT hr;
 
     TRACE("(%d, %d, %d)\n", iPartId, iStateId, iPropId);
     if(!hTheme)
@@ -125,7 +162,19 @@ HRESULT WINAPI GetThemeFont(HTHEME hTheme, HDC hdc, int iPartId,
 
     if(!(tp = MSSTYLES_FindProperty(hTheme, iPartId, iStateId, TMT_FONT, iPropId)))
         return E_PROP_ID_UNSUPPORTED;
-    return MSSTYLES_GetPropertyFont(tp, hdc, pFont);
+    hr = MSSTYLES_GetPropertyFont(tp, hdc, pFont);
+    if (SUCCEEDED(hr) && MSSTYLES_IsModernBuiltinTheme(hTheme) && pFont)
+    {
+        PTHEME_CLASS tc = hTheme;
+        pFont->lfQuality = ANTIALIASED_QUALITY;
+        lstrcpynW(pFont->lfFaceName, mui_pick_ui_font_face(hdc), LF_FACESIZE);
+        if (!wcsicmp(tc->szClassName, L"Button") &&
+            iPartId == BP_COMMANDLINK && iPropId == TMT_FONT && pFont->lfWeight < FW_SEMIBOLD)
+        {
+            pFont->lfWeight = FW_SEMIBOLD;
+        }
+    }
+    return hr;
 }
 
 /***********************************************************************
