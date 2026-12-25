@@ -18,11 +18,4 @@
 
 #include "winnls.h"
 
-typedef enum {
-    ADDON_GECKO,
-    ADDON_MONO
-} addon_t;
-
-BOOL install_addon(addon_t);
-
 extern HINSTANCE hInst;

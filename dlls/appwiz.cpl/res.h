@@ -45,12 +45,6 @@
 #define IDC_INFO_COMMENTS   1107
 #define IDC_INFO_LABEL      1108
 
-#define ID_DWL_GECKO_DIALOG 1200
-#define ID_DWL_PROGRESS     1201
-#define ID_DWL_INSTALL      1202
-#define ID_DWL_STATUS       1203
-#define ID_DWL_MONO_DIALOG  1204
-
 /* Icons */
 
 #define ICO_MAIN               1
@@ -69,8 +63,4 @@
 #define IDS_FILTER_ALL         11
 #define IDS_REMOVE             12
 #define IDS_MODIFY_REMOVE      13
-#define IDS_DOWNLOADING        14
-#define IDS_INSTALLING         15
-#define IDS_INVALID_SHA        16
 #define IDS_WAIT_COMPLETE      17
-#define IDS_DOWNLOAD_FAILED    18

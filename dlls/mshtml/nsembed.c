@@ -401,45 +401,6 @@ static void register_browser_class(void)
     browser_class = RegisterClassExW(&wndclass);
 }
 
-static BOOL install_wine_gecko(void)
-{
-    PROCESS_INFORMATION pi;
-    STARTUPINFOW si;
-    WCHAR app[MAX_PATH];
-    WCHAR *args;
-    LONG len;
-    BOOL ret;
-
-    static const WCHAR controlW[] = L"\\control.exe";
-    static const WCHAR argsW[] = L" appwiz.cpl install_gecko";
-
-    len = GetSystemDirectoryW(app, MAX_PATH-ARRAY_SIZE(controlW));
-    memcpy(app+len, controlW, sizeof(controlW));
-
-    args = malloc(len * sizeof(WCHAR) + sizeof(controlW) + sizeof(argsW));
-    if(!args)
-        return FALSE;
-
-    memcpy(args, app, len*sizeof(WCHAR) + sizeof(controlW));
-    memcpy(args + len + ARRAY_SIZE(controlW)-1, argsW, sizeof(argsW));
-
-    TRACE("starting %s\n", debugstr_w(args));
-
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    ret = CreateProcessW(app, args, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
-    free(args);
-    if (ret) {
-        CloseHandle(pi.hThread);
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        CloseHandle(pi.hProcess);
-    }else {
-        WARN("installation failed\n");
-    }
-
-    return ret;
-}
-
 static void set_environment(LPCWSTR gre_path)
 {
     size_t len, gre_path_len;
@@ -804,14 +765,15 @@ BOOL load_gecko(void)
 
         loading_thread = GetCurrentThreadId();
 
-        if(!(gecko_path = find_wine_gecko_reg())
-           && !(gecko_path = find_wine_gecko_datadir())
-           && !(gecko_path = find_wine_gecko_unix(L"\\\\?\\unix" INSTALL_DATADIR "/wine/gecko/" GECKO_DIR_NAME))
-           && (!strcmp(INSTALL_DATADIR, "/usr/share") ||
-               !(gecko_path = find_wine_gecko_unix(L"\\\\?\\unix/usr/share/wine/gecko/" GECKO_DIR_NAME)))
-           && !(gecko_path = find_wine_gecko_unix(L"\\\\?\\unix/opt/wine/gecko/" GECKO_DIR_NAME))
-           && install_wine_gecko())
-            gecko_path = find_wine_gecko_reg();
+        gecko_path = find_wine_gecko_reg();
+        if(!gecko_path)
+            gecko_path = find_wine_gecko_datadir();
+        if(!gecko_path)
+            gecko_path = find_wine_gecko_unix(L"\\\\?\\unix" INSTALL_DATADIR "/wine/gecko/" GECKO_DIR_NAME);
+        if(!gecko_path && strcmp(INSTALL_DATADIR, "/usr/share"))
+            gecko_path = find_wine_gecko_unix(L"\\\\?\\unix/usr/share/wine/gecko/" GECKO_DIR_NAME);
+        if(!gecko_path)
+            gecko_path = find_wine_gecko_unix(L"\\\\?\\unix/opt/wine/gecko/" GECKO_DIR_NAME);
 
         if(gecko_path) {
             ret = load_xul(gecko_path);

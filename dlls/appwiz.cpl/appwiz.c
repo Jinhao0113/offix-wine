@@ -897,7 +897,12 @@ static int CALLBACK propsheet_callback( HWND hwnd, UINT msg, LPARAM lparam )
     switch (msg)
     {
     case PSCB_INITIALIZED:
-        SendMessageW( hwnd, WM_SETICON, ICON_BIG, (LPARAM)LoadIconW( hInst, MAKEINTRESOURCEW(ICO_MAIN) ));
+        SendMessageW( hwnd, WM_SETICON, ICON_BIG,
+                      (LPARAM)LoadImageW( hInst, MAKEINTRESOURCEW(ICO_MAIN), IMAGE_ICON,
+                                          GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED ));
+        SendMessageW( hwnd, WM_SETICON, ICON_SMALL,
+                      (LPARAM)LoadImageW( hInst, MAKEINTRESOURCEW(ICO_MAIN), IMAGE_ICON,
+                                          GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED ));
         break;
     }
     return 0;
@@ -951,13 +956,8 @@ static LONG start_params(const WCHAR *params)
     if(!params)
         return FALSE;
 
-    if(!wcscmp(params, L"install_gecko")) {
-        install_addon(ADDON_GECKO);
-        return TRUE;
-    }
-
-    if(!wcscmp(params, L"install_mono")) {
-        install_addon(ADDON_MONO);
+    if(!wcscmp(params, L"install_gecko") || !wcscmp(params, L"install_mono")) {
+        WARN("automatic gecko/mono installation is disabled\n");
         return TRUE;
     }
 

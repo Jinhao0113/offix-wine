@@ -760,44 +760,6 @@ static int compare_versions(const char *a, const char *b)
     return 0;
 }
 
-static BOOL invoke_appwiz(void)
-{
-    PROCESS_INFORMATION pi;
-    STARTUPINFOW si;
-    WCHAR app[MAX_PATH];
-    WCHAR *args;
-    LONG len;
-    BOOL ret;
-
-    static const WCHAR controlW[] = {'\\','c','o','n','t','r','o','l','.','e','x','e',0};
-    static const WCHAR argsW[] =
-        {' ','a','p','p','w','i','z','.','c','p','l',' ','i','n','s','t','a','l','l','_','m','o','n','o',0};
-
-    len = GetSystemDirectoryW(app, MAX_PATH - ARRAY_SIZE(controlW));
-    memcpy(app+len, controlW, sizeof(controlW));
-
-    args = malloc(len * sizeof(WCHAR) + sizeof(controlW) + sizeof(argsW));
-    if(!args)
-        return FALSE;
-
-    memcpy(args, app, len*sizeof(WCHAR) + sizeof(controlW));
-    memcpy(args + len + ARRAY_SIZE(controlW) - 1, argsW, sizeof(argsW));
-
-    TRACE("starting %s\n", debugstr_w(args));
-
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    ret = CreateProcessW(app, args, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
-    free(args);
-    if (ret) {
-        CloseHandle(pi.hThread);
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        CloseHandle(pi.hProcess);
-    }
-
-    return ret;
-}
-
 static BOOL get_support_msi(LPCWSTR mono_path, LPWSTR msi_path)
 {
     static const WCHAR support_msi_relative[] = {'\\','s','u','p','p','o','r','t','\\','w','i','n','e','m','o','n','o','-','s','u','p','p','o','r','t','.','m','s','i',0};
@@ -876,7 +838,7 @@ static BOOL install_wine_mono(void)
     if (!get_mono_path(mono_path, FALSE))
     {
         TRACE("mono runtime not found\n");
-        return invoke_appwiz();
+        return FALSE;
     }
 
     TRACE("mono runtime is at %s\n", debugstr_w(mono_path));
@@ -945,7 +907,7 @@ static BOOL install_wine_mono(void)
             ERR("MsiInstallProduct failed, err=%i\n", res);
     }
 
-    ret = invoke_appwiz();
+    ret = FALSE;
 
 end:
     if (hmsi)
