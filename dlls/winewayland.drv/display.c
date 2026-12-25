@@ -265,6 +265,29 @@ static void wayland_add_device_modes(const struct gdi_device_manager *device_man
     free(modes);
 }
 
+double wayland_get_primary_scale(void)
+{
+    struct wayland_output *output;
+    double scale = 0.0;
+    UINT dpi;
+
+    pthread_mutex_lock(&process_wayland.output_mutex);
+    wl_list_for_each(output, &process_wayland.output_list, link)
+    {
+        if (!output->current.current_mode || output->current.logical_w <= 0) continue;
+        scale = (double)output->current.current_mode->width / output->current.logical_w;
+        if (output->current.logical_x == 0 && output->current.logical_y == 0) break;
+    }
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+
+    if (scale <= 0.0)
+    {
+        dpi = NtUserGetSystemDpiForProcess(NULL);
+        scale = dpi >= 96 ? dpi / 96.0 : 1.0;
+    }
+    return scale >= 0.5 ? scale : 1.0;
+}
+
 /***********************************************************************
  *      UpdateDisplayDevices (WAYLAND.@)
  */
@@ -293,6 +316,23 @@ UINT WAYLAND_UpdateDisplayDevices(const struct gdi_device_manager *device_manage
 
     /* Populate GDI devices. */
     wayland_add_device_gpu(device_manager, param);
+
+    if (output_info_array.size == 0)
+    {
+        struct wayland_output_mode fallback_mode = { .width = 1920, .height = 1080, .refresh = 60000 };
+        struct gdi_monitor fallback_mon = { 0 };
+        DEVMODEW current = { .dmSize = sizeof(current) };
+        UINT dpi = NtUserGetSystemDpiForProcess(NULL);
+
+        TRACE("No active wl_output found; registering 1920x1080 fallback display\n");
+        device_manager->add_source("WaylandFallback", state_flags, dpi, param);
+        SetRect(&fallback_mon.rc_monitor, 0, 0, fallback_mode.width, fallback_mode.height);
+        fallback_mon.rc_work = fallback_mon.rc_monitor;
+        device_manager->add_monitor(&fallback_mon, param);
+        populate_devmode(&fallback_mode, &current);
+        current.dmFields |= DM_POSITION;
+        device_manager->add_modes(&current, 1, &current, param);
+    }
 
     wl_array_for_each(output_info, &output_info_array)
     {

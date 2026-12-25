@@ -215,7 +215,10 @@ static void *import_data(void *data, size_t size, size_t *ret_size)
 static struct data_device_format supported_formats[] =
 {
     {"text/plain;charset=utf-8", CF_UNICODETEXT, NULL, export_unicode_text, import_unicode_text},
+    {"text/plain", CF_UNICODETEXT, NULL, export_unicode_text, import_unicode_text},
+    {"utf8_string", CF_UNICODETEXT, NULL, export_unicode_text, import_unicode_text},
     {"text/rtf", 0, rich_text_formatW, export_data, import_data},
+    {"application/rtf", 0, rich_text_formatW, export_data, import_data},
     {"image/tiff", CF_TIFF, NULL, export_data, import_data},
     {"image/png", 0, pngW, export_data, import_data},
     {"image/jpeg", 0, jfifW, export_data, import_data},
@@ -757,10 +760,18 @@ static void clipboard_update(void)
     }
     else
     {
+        BOOL has_focus = FALSE;
         serial = InterlockedCompareExchange(&process_wayland.input_serial, 0, 0);
         pthread_mutex_lock(&process_wayland.keyboard.mutex);
-        if (!process_wayland.keyboard.focused_hwnd) serial = 0;
+        if (process_wayland.keyboard.focused_hwnd) has_focus = TRUE;
         pthread_mutex_unlock(&process_wayland.keyboard.mutex);
+        if (!has_focus)
+        {
+            pthread_mutex_lock(&process_wayland.pointer.mutex);
+            if (process_wayland.pointer.focused_hwnd) has_focus = TRUE;
+            pthread_mutex_unlock(&process_wayland.pointer.mutex);
+        }
+        if (!has_focus) serial = 0;
         if (process_wayland.wl_data_device_manager && serial)
         {
             wl_source = wl_data_device_manager_create_data_source(
@@ -796,13 +807,16 @@ static void clipboard_update(void)
 
     for (i = 0; i < formats_size; ++i)
     {
-        struct data_device_format *format =
-            data_device_format_for_clipboard_format(formats[i], NULL);
-        if (format)
+        struct data_device_format *format;
+        for (format = supported_formats; format->mime_type; ++format)
         {
-            TRACE("offering mime=%s for format=%u\n", format->mime_type, formats[i]);
-            if (wl_source) wl_data_source_offer(wl_source, format->mime_type);
-            else zwlr_data_control_source_v1_offer(zwlr_source, format->mime_type);
+            if (format->clipboard_format == formats[i])
+            {
+                const char *offer_mime = !strcmp(format->mime_type, "utf8_string") ? "UTF8_STRING" : format->mime_type;
+                TRACE("offering mime=%s for format=%u\n", offer_mime, formats[i]);
+                if (wl_source) wl_data_source_offer(wl_source, offer_mime);
+                else zwlr_data_control_source_v1_offer(zwlr_source, offer_mime);
+            }
         }
     }
 

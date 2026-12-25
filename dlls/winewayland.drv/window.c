@@ -30,6 +30,7 @@
 #include "ntstatus.h"
 
 #include "waylanddrv.h"
+#include "ntuser.h"
 
 #include "wine/debug.h"
 
@@ -308,6 +309,11 @@ static void wayland_win_data_update_wayland_state(struct wayland_win_data *data)
          * we use the config fields to mark them as updated. */
         surface->processing.serial = 1;
         surface->processing.processed = TRUE;
+        if (surface->content_width && surface->content_height &&
+            wayland_surface_reconfigure(surface))
+        {
+            wl_surface_commit(surface->wl_surface);
+        }
         break;
     }
 
@@ -364,6 +370,26 @@ static inline HWND get_active_window(void)
     return NtUserGetGUIThreadInfo(GetCurrentThreadId(), &info) ? info.hwndActive : 0;
 }
 
+static BOOL wayland_win_has_visible_surface(HWND hwnd);
+
+static BOOL is_owned_borderless_tool_popup(HWND hwnd, DWORD style, DWORD ex_style, BOOL fullscreen)
+{
+    HWND owner;
+
+    if (fullscreen) return FALSE;
+    if (!(style & WS_POPUP)) return FALSE;
+    if ((style & WS_CAPTION) == WS_CAPTION) return FALSE;
+    if (style & (WS_THICKFRAME | WS_SYSMENU)) return FALSE;
+    if (!(ex_style & WS_EX_TOOLWINDOW)) return FALSE;
+    if (ex_style & (WS_EX_APPWINDOW | WS_EX_DLGMODALFRAME)) return FALSE;
+
+    owner = NtUserGetWindowRelative(hwnd, GW_OWNER);
+    if (!owner) return FALSE;
+    owner = NtUserGetAncestor(owner, GA_ROOT);
+    if (!owner || owner == hwnd) return FALSE;
+    return wayland_win_has_visible_surface(owner);
+}
+
 /***********************************************************************
  *		is_window_managed
  *
@@ -376,6 +402,10 @@ static BOOL is_window_managed(HWND hwnd, UINT swp_flags, BOOL fullscreen)
     /* child windows are not managed */
     style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
     if ((style & (WS_CHILD|WS_POPUP)) == WS_CHILD) return FALSE;
+    ex_style = NtUserGetWindowLongW(hwnd, GWL_EXSTYLE);
+    /* Keep owned borderless tool flyouts (e.g., Office Net UI popups) anchored
+     * as positioned subsurfaces even when activated/focused. */
+    if (is_owned_borderless_tool_popup(hwnd, style, ex_style, fullscreen)) return FALSE;
     /* activated windows are managed */
     if (!(swp_flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW))) return TRUE;
     if (hwnd == get_active_window()) return TRUE;
@@ -391,7 +421,6 @@ static BOOL is_window_managed(HWND hwnd, UINT swp_flags, BOOL fullscreen)
         if (fullscreen) return TRUE;
     }
     /* application windows are managed */
-    ex_style = NtUserGetWindowLongW(hwnd, GWL_EXSTYLE);
     if (ex_style & WS_EX_APPWINDOW) return TRUE;
     /* windows that own popups are managed */
     if (has_owned_popups(hwnd)) return TRUE;
@@ -423,9 +452,34 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
 
     if (!data && !(data = wayland_win_data_create(hwnd, rects))) return FALSE;
 
+    data->shaped = shaped;
+
     wayland_win_data_release(data);
 
     return TRUE;
+}
+
+static struct wayland_win_data *wayland_win_data_get_unlocked(HWND hwnd)
+{
+    struct rb_entry *entry;
+
+    if ((entry = rb_get(&win_data_rb, hwnd)))
+        return RB_ENTRY_VALUE(entry, struct wayland_win_data, entry);
+    return NULL;
+}
+
+static BOOL wayland_win_has_visible_surface(HWND hwnd)
+{
+    struct wayland_win_data *data;
+    BOOL ret = FALSE;
+
+    if (!hwnd) return FALSE;
+    if ((data = wayland_win_data_get(hwnd)))
+    {
+        ret = data->wayland_surface && data->wayland_surface->role != WAYLAND_SURFACE_ROLE_NONE;
+        wayland_win_data_release(data);
+    }
+    return ret;
 }
 
 /***********************************************************************
@@ -435,6 +489,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
                               const struct window_rects *new_rects, struct window_surface *surface)
 {
     HWND owner = NtUserGetAncestor(hwnd, GA_ROOT);
+    HWND gw_owner = 0;
     struct wayland_surface *owner_surface;
     struct wayland_win_data *data, *owner_data;
     BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
@@ -444,11 +499,42 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     /* Get the managed state with win_data unlocked, as is_window_managed
      * may need to query win_data information about other HWNDs and thus
      * acquire the lock itself internally. */
-    if (!(managed = is_window_managed(hwnd, swp_flags, fullscreen)) && surface) owner = owner_hint;
+    if (!(managed = is_window_managed(hwnd, swp_flags, fullscreen)) && surface)
+    {
+        owner = owner_hint;
+        /* If an unowned popup/dropdown/tooltip appears near the window border where
+         * WindowFromPoint(left-1, top-1) missed our process's window, anchor it as
+         * a subsurface of our active/foreground toplevel rather than letting it
+         * become a detached compositor-positioned xdg_toplevel. */
+        if (!owner || owner == hwnd || !wayland_win_has_visible_surface(owner))
+        {
+            HWND active = get_active_window();
+            if (!active || active == hwnd || !wayland_win_has_visible_surface(active))
+                active = NtUserGetForegroundWindow();
+            if (active && active != hwnd && wayland_win_has_visible_surface(active))
+                owner = active;
+        }
+    }
+    else if (managed && surface)
+    {
+        gw_owner = NtUserGetWindowRelative(hwnd, GW_OWNER);
+        if (gw_owner) gw_owner = NtUserGetAncestor(gw_owner, GA_ROOT);
+    }
 
     if (!(data = wayland_win_data_get(hwnd))) return;
-    owner_data = owner && owner != hwnd ? wayland_win_data_get(owner) : NULL;
+    owner_data = owner && owner != hwnd ? wayland_win_data_get_unlocked(owner) : NULL;
     owner_surface = owner_data ? owner_data->wayland_surface : NULL;
+    /* Unwrap nested subsurfaces so popups always anchor directly to a stable toplevel. */
+    if (owner_surface && owner_surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE)
+    {
+        int depth;
+        for (depth = 0; depth < 8 && owner_surface && owner_surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE; depth++)
+        {
+            struct wayland_win_data *parent_data = owner_surface->owner_hwnd ?
+                wayland_win_data_get_unlocked(owner_surface->owner_hwnd) : NULL;
+            owner_surface = parent_data ? parent_data->wayland_surface : NULL;
+        }
+    }
 
     data->rects = *new_rects;
     data->is_fullscreen = fullscreen;
@@ -465,10 +551,31 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     }
     else if (wayland_win_data_create_wayland_surface(data, owner_surface))
     {
+        if (wayland_surface_is_toplevel(data->wayland_surface))
+        {
+            struct xdg_toplevel *parent_toplevel = NULL;
+            if (gw_owner && gw_owner != hwnd)
+            {
+                struct wayland_win_data *gw_data = wayland_win_data_get_unlocked(gw_owner);
+                struct wayland_surface *gw_surface = gw_data ? gw_data->wayland_surface : NULL;
+                int depth;
+                for (depth = 0; depth < 8 && gw_surface && gw_surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE; depth++)
+                {
+                    struct wayland_win_data *p_data = gw_surface->owner_hwnd ?
+                        wayland_win_data_get_unlocked(gw_surface->owner_hwnd) : NULL;
+                    gw_surface = p_data ? p_data->wayland_surface : NULL;
+                }
+                if (gw_surface && wayland_surface_is_toplevel(gw_surface) &&
+                    gw_surface != data->wayland_surface)
+                {
+                    parent_toplevel = gw_surface->xdg_toplevel;
+                }
+            }
+            xdg_toplevel_set_parent(data->wayland_surface->xdg_toplevel, parent_toplevel);
+        }
         wayland_win_data_update_wayland_state(data);
     }
 
-    if (owner_data) wayland_win_data_release(owner_data);
     wayland_win_data_release(data);
 }
 
@@ -477,11 +584,16 @@ static void wayland_configure_window(HWND hwnd)
     struct wayland_surface *surface;
     INT width, height;
     UINT flags = 0;
-    uint32_t state;
+    uint32_t state, prev_state;
+    const uint32_t strict_mask = WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED |
+                                 WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN |
+                                 WAYLAND_SURFACE_CONFIG_STATE_TILED;
     DWORD style;
     BOOL needs_enter_size_move = FALSE;
     BOOL needs_exit_size_move = FALSE;
     BOOL restoring_from_minimize = FALSE;
+    BOOL move_window = FALSE;
+    POINT target_origin;
     struct wayland_win_data *data;
     RECT rect, surface_rect;
 
@@ -510,9 +622,20 @@ static void wayland_configure_window(HWND hwnd)
     memset(&surface->requested, 0, sizeof(surface->requested));
 
     state = surface->processing.state;
+    prev_state = surface->current.state;
+    target_origin.x = data->rects.window.left;
+    target_origin.y = data->rects.window.top;
+
+    if (!(prev_state & strict_mask) && (state & strict_mask) &&
+        !(surface->window.minimized || data->rects.window.left <= -32000))
+    {
+        data->normal_rect = data->rects.window;
+        data->has_normal_rect = TRUE;
+    }
+
     /* Ignore size hints if we don't have a state that requires strict
-     * size adherence, in order to avoid spurious resizes. */
-    if (state)
+     * size adherence, unless transitioning back from maximized/tiled/fullscreen. */
+    if (state || (prev_state & strict_mask))
     {
         width = surface->processing.rect.right - surface->processing.rect.left;
         height = surface->processing.rect.bottom - surface->processing.rect.top;
@@ -579,16 +702,44 @@ static void wayland_configure_window(HWND hwnd)
 
     SetRect(&rect, 0, 0, width, height);
     rect = map_rect_from_surface(surface, rect);
-    OffsetRect(&rect, data->rects.window.left, data->rects.window.top);
+
+    if (state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED |
+                 WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
+    {
+        HMONITOR hmon = NtUserMonitorFromRect(&data->rects.window, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi = { .cbSize = sizeof(mi) };
+        if (hmon && NtUserGetMonitorInfo(hmon, &mi))
+        {
+            target_origin.x = mi.rcMonitor.left;
+            target_origin.y = mi.rcMonitor.top;
+            move_window = TRUE;
+        }
+    }
+    else if ((prev_state & strict_mask) && !(state & strict_mask) && data->has_normal_rect)
+    {
+        target_origin.x = data->normal_rect.left;
+        target_origin.y = data->normal_rect.top;
+        move_window = TRUE;
+        if (rect.left == rect.right || rect.bottom == rect.top)
+        {
+            SetRect(&rect, 0, 0,
+                    data->normal_rect.right - data->normal_rect.left,
+                    data->normal_rect.bottom - data->normal_rect.top);
+        }
+        data->has_normal_rect = FALSE;
+    }
+
+    OffsetRect(&rect, target_origin.x, target_origin.y);
 
     wayland_win_data_release(data);
 
-    TRACE("processing=%dx%d,%#x\n", width, height, state);
+    TRACE("processing=%dx%d,%#x move=%d\n", width, height, state, move_window);
 
     if (needs_enter_size_move) send_message(hwnd, WM_ENTERSIZEMOVE, 0, 0);
     if (needs_exit_size_move) send_message(hwnd, WM_EXITSIZEMOVE, 0, 0);
 
-    flags |= SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE;
+    flags |= SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
+    if (!move_window) flags |= SWP_NOMOVE;
     if (rect.left == rect.right || rect.bottom == rect.top) flags |= SWP_NOSIZE;
 
     style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
@@ -608,6 +759,104 @@ static void wayland_configure_window(HWND hwnd)
     }
 
     NtUserSetRawWindowPos(hwnd, rect, flags, FALSE);
+}
+
+static void activation_token_handle_done(void *user_data,
+                                         struct xdg_activation_token_v1 *activation_token,
+                                         const char *token)
+{
+    HWND hwnd = user_data;
+    struct wayland_win_data *data;
+    struct wayland_surface *surface;
+
+    if (token && token[0] && process_wayland.xdg_activation_v1 &&
+        (data = wayland_win_data_get(hwnd)))
+    {
+        if ((surface = data->wayland_surface) && wayland_surface_is_toplevel(surface))
+        {
+            xdg_activation_v1_activate(process_wayland.xdg_activation_v1, token, surface->wl_surface);
+            wl_display_flush(process_wayland.wl_display);
+        }
+        wayland_win_data_release(data);
+    }
+    xdg_activation_token_v1_destroy(activation_token);
+}
+
+static const struct xdg_activation_token_v1_listener activation_token_listener =
+{
+    activation_token_handle_done,
+};
+
+/**********************************************************************
+ *           WAYLAND_ActivateWindow
+ */
+void WAYLAND_ActivateWindow(HWND hwnd, HWND previous)
+{
+    struct wayland_win_data *data, *src_data;
+    struct wayland_surface *surface;
+    struct wl_surface *src_wl_surface = NULL;
+    struct xdg_activation_token_v1 *token_obj = NULL;
+    const char *env_token;
+    HWND src_hwnd = NULL;
+    uint32_t serial;
+
+    (void)previous;
+    if (!hwnd || !process_wayland.xdg_activation_v1) return;
+    hwnd = NtUserGetAncestor(hwnd, GA_ROOT);
+
+    env_token = getenv("XDG_ACTIVATION_TOKEN");
+    if (env_token && env_token[0])
+    {
+        if ((data = wayland_win_data_get(hwnd)))
+        {
+            if ((surface = data->wayland_surface) && wayland_surface_is_toplevel(surface))
+            {
+                xdg_activation_v1_activate(process_wayland.xdg_activation_v1, env_token, surface->wl_surface);
+                unsetenv("XDG_ACTIVATION_TOKEN");
+                wl_display_flush(process_wayland.wl_display);
+            }
+            wayland_win_data_release(data);
+        }
+        return;
+    }
+
+    pthread_mutex_lock(&process_wayland.keyboard.mutex);
+    src_hwnd = process_wayland.keyboard.focused_hwnd;
+    pthread_mutex_unlock(&process_wayland.keyboard.mutex);
+    if (!src_hwnd)
+    {
+        pthread_mutex_lock(&process_wayland.pointer.mutex);
+        src_hwnd = process_wayland.pointer.focused_hwnd;
+        pthread_mutex_unlock(&process_wayland.pointer.mutex);
+    }
+    if (!src_hwnd || src_hwnd == hwnd) return;
+
+    serial = InterlockedCompareExchange(&process_wayland.input_serial, 0, 0);
+    if (!serial) return;
+
+    if (!(data = wayland_win_data_get(hwnd))) return;
+    if ((surface = data->wayland_surface) && wayland_surface_is_toplevel(surface))
+    {
+        src_data = wayland_win_data_get_unlocked(src_hwnd);
+        if (src_data && src_data->wayland_surface)
+            src_wl_surface = src_data->wayland_surface->wl_surface;
+        if (src_wl_surface)
+            token_obj = xdg_activation_v1_get_activation_token(process_wayland.xdg_activation_v1);
+        if (token_obj)
+        {
+            xdg_activation_token_v1_add_listener(token_obj, &activation_token_listener, hwnd);
+            pthread_mutex_lock(&process_wayland.seat.mutex);
+            if (process_wayland.seat.wl_seat)
+                xdg_activation_token_v1_set_serial(token_obj, serial, process_wayland.seat.wl_seat);
+            pthread_mutex_unlock(&process_wayland.seat.mutex);
+            xdg_activation_token_v1_set_surface(token_obj, src_wl_surface);
+            if (process_app_id || process_name)
+                xdg_activation_token_v1_set_app_id(token_obj, process_app_id ? process_app_id : process_name);
+            xdg_activation_token_v1_commit(token_obj);
+        }
+    }
+    wayland_win_data_release(data);
+    if (token_obj) wl_display_flush(process_wayland.wl_display);
 }
 
 /**********************************************************************
@@ -752,15 +1001,22 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT 
     struct wayland_surface *surface;
     struct wayland_win_data *data;
 
+    HWND pointer_hwnd;
+
     TRACE("cmd=%lx hwnd=%p, %lx, %lx\n",
           (long)command, hwnd, (long)wparam, lparam);
 
     pthread_mutex_lock(&process_wayland.pointer.mutex);
-    if (process_wayland.pointer.focused_hwnd == hwnd)
-        button_serial = process_wayland.pointer.button_serial;
-    else
-        button_serial = 0;
+    pointer_hwnd = process_wayland.pointer.focused_hwnd;
+    button_serial = pointer_hwnd ? process_wayland.pointer.button_serial : 0;
     pthread_mutex_unlock(&process_wayland.pointer.mutex);
+
+    if (pointer_hwnd && pointer_hwnd != hwnd &&
+        NtUserGetAncestor(pointer_hwnd, GA_ROOT) != hwnd &&
+        NtUserGetWindowRelative(pointer_hwnd, GW_OWNER) != hwnd)
+    {
+        button_serial = 0;
+    }
 
     if (command == SC_MOVE || command == SC_SIZE)
     {

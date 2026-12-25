@@ -25,14 +25,71 @@
 #include "config.h"
 
 #include <assert.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "waylanddrv.h"
+#include "winternl.h"
+#include "ntuser.h"
 #include "wine/debug.h"
 #include "wine/server.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
+
+static const WCHAR exported_handle_propW[] =
+{
+    '_','_','w','i','n','e','_','w','a','y','l','a','n','d','_',
+    'e','x','p','o','r','t','e','d','_','h','a','n','d','l','e',0
+};
+
+static void zxdg_exported_v2_handle_exported(void *user_data,
+                                             struct zxdg_exported_v2 *zxdg_exported_v2,
+                                             const char *handle_str)
+{
+    HWND hwnd = user_data;
+    struct wayland_win_data *data;
+    struct wayland_surface *surface;
+    char prefixed[256];
+    WCHAR prefixedW[256];
+    int len, i;
+    RTL_ATOM atom = 0;
+
+    if (!handle_str || !handle_str[0]) return;
+    len = snprintf(prefixed, sizeof(prefixed), "wayland:%s", handle_str);
+    if (len <= 0 || len >= (int)ARRAY_SIZE(prefixedW)) return;
+    for (i = 0; i <= len; i++) prefixedW[i] = (unsigned char)prefixed[i];
+
+    if (NtAddAtom(prefixedW, len * sizeof(WCHAR), &atom) || !atom) return;
+
+    if (!(data = wayland_win_data_get(hwnd)))
+    {
+        NtDeleteAtom(atom);
+        return;
+    }
+
+    if ((surface = data->wayland_surface) && wayland_surface_is_toplevel(surface) &&
+        surface->zxdg_exported_v2 == zxdg_exported_v2)
+    {
+        if (surface->exported_handle_atom)
+            NtDeleteAtom(surface->exported_handle_atom);
+        surface->exported_handle_atom = atom;
+        NtUserSetProp(hwnd, exported_handle_propW, (HANDLE)(ULONG_PTR)atom);
+        TRACE("hwnd=%p exported Wayland handle=%s\n", hwnd, prefixed);
+    }
+    else
+    {
+        NtDeleteAtom(atom);
+    }
+
+    wayland_win_data_release(data);
+}
+
+static const struct zxdg_exported_v2_listener zxdg_exported_v2_listener =
+{
+    zxdg_exported_v2_handle_exported,
+};
 
 static struct wp_image_description_v1 *scrgb_desc;
 static struct wp_image_description_v1 *bt2100_desc;
@@ -233,6 +290,7 @@ void wp_fractional_scale_handle_scale(void* user_data,
     struct wayland_win_data *data;
     struct wayland_surface *surface;
     double scale = scale_fixed / 120.0;
+    BOOL should_reconfigure = FALSE;
     HWND hwnd = user_data;
 
     TRACE("hwnd=%p scale=%lf\n", hwnd, scale);
@@ -255,9 +313,19 @@ void wp_fractional_scale_handle_scale(void* user_data,
         surface->processing.serial = 1;
         surface->processing.processed = TRUE;
     }
+    else if (wayland_surface_is_toplevel(surface) &&
+             surface->current.serial &&
+             (surface->current.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED |
+                                        WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN |
+                                        WAYLAND_SURFACE_CONFIG_STATE_TILED)))
+    {
+        should_reconfigure = surface->requested.serial == 0;
+        surface->requested = surface->current;
+    }
 
     wayland_win_data_release(data);
 
+    if (should_reconfigure) NtUserPostMessage(hwnd, WM_WAYLAND_CONFIGURE, 0, 0);
     NtUserExposeWindowSurface(hwnd, 0, NULL);
 }
 
@@ -435,8 +503,16 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
     if (!surface->xdg_toplevel) goto err;
     xdg_toplevel_add_listener(surface->xdg_toplevel, &xdg_toplevel_listener, surface->hwnd);
 
-    if (process_name)
-        xdg_toplevel_set_app_id(surface->xdg_toplevel, process_name);
+    if (process_app_id || process_name)
+        xdg_toplevel_set_app_id(surface->xdg_toplevel, process_app_id ? process_app_id : process_name);
+
+    if (process_wayland.zxdg_exporter_v2)
+    {
+        surface->zxdg_exported_v2 =
+            zxdg_exporter_v2_export_toplevel(process_wayland.zxdg_exporter_v2, surface->wl_surface);
+        if (surface->zxdg_exported_v2)
+            zxdg_exported_v2_add_listener(surface->zxdg_exported_v2, &zxdg_exported_v2_listener, surface->hwnd);
+    }
 
     if (!NtUserInternalGetWindowText(surface->hwnd, text, ARRAY_SIZE(text)))
         text[0] = 0;
@@ -444,7 +520,17 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
 
     wayland_surface_assign_icon(surface);
 
-    wayland_surface_init_fractional_scale(surface, 1.0);
+    wayland_surface_init_fractional_scale(surface, wayland_get_primary_scale());
+
+    if (process_wayland.xdg_activation_v1)
+    {
+        const char *env_token = getenv("XDG_ACTIVATION_TOKEN");
+        if (env_token && env_token[0])
+        {
+            xdg_activation_v1_activate(process_wayland.xdg_activation_v1, env_token, surface->wl_surface);
+            unsetenv("XDG_ACTIVATION_TOKEN");
+        }
+    }
 
     wl_surface_commit(surface->wl_surface);
     wl_display_flush(process_wayland.wl_display);
@@ -524,6 +610,19 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
         break;
 
     case WAYLAND_SURFACE_ROLE_TOPLEVEL:
+        if (surface->exported_handle_atom)
+        {
+            NtUserRemoveProp(surface->hwnd, exported_handle_propW);
+            NtDeleteAtom(surface->exported_handle_atom);
+            surface->exported_handle_atom = 0;
+        }
+
+        if (surface->zxdg_exported_v2)
+        {
+            zxdg_exported_v2_destroy(surface->zxdg_exported_v2);
+            surface->zxdg_exported_v2 = NULL;
+        }
+
         if (surface->xdg_toplevel_icon)
         {
             xdg_toplevel_icon_manager_v1_set_icon(
@@ -774,6 +873,81 @@ static void wayland_surface_reconfigure_size(struct wayland_surface *surface,
  *
  * Reconfigures the subsurface covering the client area.
  */
+static void restack_child_client_surfaces(HWND parent, HWND toplevel,
+                                          struct wl_surface **prev_surface, int depth)
+{
+    HWND child;
+
+    if (depth > 32) return;
+    child = NtUserGetWindowRelative(parent, GW_CHILD);
+    if (child) child = NtUserGetWindowRelative(child, GW_HWNDLAST);
+
+    while (child)
+    {
+        struct wayland_win_data *cdata = wayland_win_data_get(child);
+        if (cdata)
+        {
+            if (cdata->client_surface &&
+                cdata->client_surface->wl_subsurface &&
+                cdata->client_surface->toplevel == toplevel)
+            {
+                wl_subsurface_place_above(cdata->client_surface->wl_subsurface, *prev_surface);
+                *prev_surface = cdata->client_surface->wl_surface;
+            }
+            wayland_win_data_release(cdata);
+        }
+        /* In Win32, child windows always composite in front of their parent window. */
+        restack_child_client_surfaces(child, toplevel, prev_surface, depth + 1);
+        child = NtUserGetWindowRelative(child, GW_HWNDPREV);
+    }
+}
+
+static void wayland_restack_toplevel_subsurfaces(HWND toplevel,
+                                                 struct wayland_win_data *toplevel_data,
+                                                 struct wayland_surface *toplevel_surface)
+{
+    struct wl_surface *prev_surface;
+    HWND popup;
+
+    if (!toplevel || !toplevel_surface || !toplevel_surface->wl_surface) return;
+    prev_surface = toplevel_surface->wl_surface;
+
+    if (toplevel_data && toplevel_data->client_surface &&
+        toplevel_data->client_surface->wl_subsurface &&
+        toplevel_data->client_surface->toplevel == toplevel)
+    {
+        wl_subsurface_place_above(toplevel_data->client_surface->wl_subsurface, prev_surface);
+        prev_surface = toplevel_data->client_surface->wl_surface;
+    }
+
+    restack_child_client_surfaces(toplevel, toplevel, &prev_surface, 0);
+
+    /* Stack owned popup subsurfaces (menus, dropdowns, tooltips) above all client subsurfaces
+     * in back-to-front Win32 Z-order. */
+    popup = NtUserGetWindowRelative(NtUserGetDesktopWindow(), GW_CHILD);
+    if (popup) popup = NtUserGetWindowRelative(popup, GW_HWNDLAST);
+    while (popup)
+    {
+        if (popup != toplevel)
+        {
+            struct wayland_win_data *pdata = wayland_win_data_get(popup);
+            if (pdata)
+            {
+                if (pdata->wayland_surface &&
+                    pdata->wayland_surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE &&
+                    pdata->wayland_surface->wl_subsurface &&
+                    pdata->wayland_surface->owner_hwnd == toplevel)
+                {
+                    wl_subsurface_place_above(pdata->wayland_surface->wl_subsurface, prev_surface);
+                    prev_surface = pdata->wayland_surface->wl_surface;
+                }
+                wayland_win_data_release(pdata);
+            }
+        }
+        popup = NtUserGetWindowRelative(popup, GW_HWNDPREV);
+    }
+}
+
 static void wayland_surface_reconfigure_client(struct wayland_surface *surface,
                                                struct wayland_client_surface *client,
                                                const RECT *client_rect)
@@ -786,10 +960,7 @@ static void wayland_surface_reconfigure_client(struct wayland_surface *surface,
     TRACE("hwnd=%p rect=%s\n", surface->hwnd, wine_dbgstr_rect(&rect));
 
     if (client->wl_subsurface)
-    {
         wl_subsurface_set_position(client->wl_subsurface, rect.left, rect.top);
-        wl_subsurface_place_above(client->wl_subsurface, surface->wl_surface);
-    }
 
     if (rect.left != rect.right && rect.top != rect.bottom)
         wp_viewport_set_destination(client->wp_viewport, rect.right - rect.left, rect.bottom - rect.top);
@@ -865,10 +1036,7 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
         TRACE("hwnd=%p rect=%s\n", surface->hwnd, wine_dbgstr_rect(&rect));
 
         wl_subsurface_set_position(surface->wl_subsurface, rect.left, rect.top);
-        if (owner_data->client_surface && owner_data->client_surface->wl_subsurface)
-            wl_subsurface_place_above(surface->wl_subsurface, owner_data->client_surface->wl_surface);
-        else
-            wl_subsurface_place_above(surface->wl_subsurface, owner_surface->wl_surface);
+        wayland_restack_toplevel_subsurfaces(surface->owner_hwnd, owner_data, owner_surface);
         wl_surface_commit(owner_surface->wl_surface);
 
         memset(&surface->processing, 0, sizeof(surface->processing));
@@ -1310,6 +1478,16 @@ static void wayland_client_surface_present(struct client_surface *client, HDC hd
     wayland_win_data_release(data);
 
     set_client_surface(hwnd, surface);
+
+    if ((data = wayland_win_data_get(toplevel)))
+    {
+        if ((wayland_surface = data->wayland_surface))
+        {
+            wayland_restack_toplevel_subsurfaces(toplevel, data, wayland_surface);
+            wl_surface_commit(wayland_surface->wl_surface);
+        }
+        wayland_win_data_release(data);
+    }
 }
 
 static BOOL wayland_client_surface_set_color_space(struct client_surface *client, VkColorSpaceKHR color_space)
@@ -1448,8 +1626,19 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
         client->toplevel = toplevel;
     }
 
+    if (client->client.hwnd)
+    {
+        struct wayland_win_data *child_data = wayland_win_data_get(client->client.hwnd);
+        if (child_data)
+        {
+            if (!child_data->client_surface) child_data->client_surface = client;
+            wayland_win_data_release(child_data);
+        }
+    }
+
     wayland_surface_reconfigure_client(surface, client, rect);
-    /* Commit to apply subsurface positioning. */
+    wayland_restack_toplevel_subsurfaces(toplevel, toplevel_data, surface);
+    /* Commit to apply subsurface positioning and Z-order. */
     wl_surface_commit(surface->wl_surface);
 
 done:

@@ -31,6 +31,7 @@
 
 #include "ntstatus.h"
 #include "waylanddrv.h"
+#include "ntuser.h"
 #include "wine/debug.h"
 
 #ifdef HAVE_LIBWAYLAND_EGL
@@ -68,6 +69,48 @@ static EGLConfig egl_config_for_format(int format)
     return egl->configs[(format - 1) % egl->config_count];
 }
 
+static BOOL wayland_window_needs_alpha(HWND hwnd, HWND toplevel)
+{
+    HWND root = toplevel ? toplevel : NtUserGetAncestor(hwnd, GA_ROOT);
+    DWORD ex_style = NtUserGetWindowLongW(hwnd, GWL_EXSTYLE);
+    DWORD root_style, root_ex_style;
+    struct wayland_win_data *data;
+    BOOL shaped = FALSE;
+
+    if (ex_style & WS_EX_LAYERED) return TRUE;
+    if (!root) return FALSE;
+
+    root_ex_style = NtUserGetWindowLongW(root, GWL_EXSTYLE);
+    if (root_ex_style & WS_EX_LAYERED) return TRUE;
+
+    root_style = NtUserGetWindowLongW(root, GWL_STYLE);
+    /* Borderless popups (e.g., Office Teaching Callouts, NetUI beak flyouts,
+     * and mini-toolbars) rely on per-pixel alpha outside their drawn shape,
+     * whereas decorated application frames (WS_CAPTION/WS_THICKFRAME) and
+     * unshaped fullscreen popups should remain opaque. */
+    if ((root_style & WS_POPUP) && (root_style & WS_CAPTION) != WS_CAPTION &&
+        !(root_style & WS_THICKFRAME))
+    {
+        if ((data = wayland_win_data_get(root)))
+        {
+            shaped = data->shaped;
+            wayland_win_data_release(data);
+        }
+        if (shaped) return TRUE;
+        if ((root_ex_style & WS_EX_TOOLWINDOW) && NtUserGetWindowRelative(root, GW_OWNER))
+            return TRUE;
+    }
+
+    if (hwnd != root && (data = wayland_win_data_get(hwnd)))
+    {
+        shaped = data->shaped;
+        wayland_win_data_release(data);
+        if (shaped) return TRUE;
+    }
+
+    return FALSE;
+}
+
 static BOOL wayland_opengl_surface_create(struct client_surface *client, int format, struct opengl_drawable **drawable)
 {
     struct wayland_client_surface *surface = impl_from_client_surface(client);
@@ -76,18 +119,21 @@ static BOOL wayland_opengl_surface_create(struct client_surface *client, int for
     struct wayland_gl_drawable *gl;
     struct wgl_pixel_format desc;
     HWND hwnd = client->hwnd;
+    BOOL present_opaque;
     SIZE size;
 
     TRACE("client=%s format=%d\n", debugstr_client_surface(client), format);
 
     p_egl_describe_pixel_format( format, &desc );
 
+    present_opaque = !wayland_window_needs_alpha(hwnd, client->toplevel);
+
     if (!egl->extensions[EGL_EXT_present_opaque])
         WARN("Missing EGL_EXT_present_opaque extension\n");
     else
     {
         *attrib++ = EGL_PRESENT_OPAQUE_EXT;
-        *attrib++ = EGL_TRUE;
+        *attrib++ = present_opaque ? EGL_TRUE : EGL_FALSE;
     }
     if (desc.framebuffer_srgb_capable)
     {
@@ -108,7 +154,8 @@ static BOOL wayland_opengl_surface_create(struct client_surface *client, int for
     if (!(gl->base.surface = funcs->p_eglCreateWindowSurface(egl->display, config, gl->wl_egl_window, attribs))) goto err;
     set_client_surface(hwnd, surface);
 
-    TRACE("Created drawable %s with egl_surface %p\n", debugstr_opengl_drawable(&gl->base), gl->base.surface);
+    TRACE("Created drawable %s with egl_surface %p present_opaque=%d\n",
+          debugstr_opengl_drawable(&gl->base), gl->base.surface, present_opaque);
 
     *drawable = &gl->base;
     return TRUE;

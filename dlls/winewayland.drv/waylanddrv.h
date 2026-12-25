@@ -36,6 +36,8 @@
 #include "viewporter-client-protocol.h"
 #include "xdg-output-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
+#include "xdg-activation-v1-client-protocol.h"
+#include "xdg-foreign-unstable-v2-client-protocol.h"
 #include "wlr-data-control-unstable-v1-client-protocol.h"
 #include "xdg-toplevel-icon-v1-client-protocol.h"
 #include "pointer-warp-v1-client-protocol.h"
@@ -60,6 +62,7 @@
  */
 
 extern char *process_name;
+extern char *process_app_id;
 extern struct wayland process_wayland;
 
 /**********************************************************************
@@ -134,6 +137,9 @@ struct wayland_text_input
     } preedit, current_preedit;
     WCHAR *commit_string;
     HWND focused_hwnd;
+    HWND cursor_hwnd;
+    RECT cursor_rect;
+    BOOL has_cursor_rect;
     pthread_mutex_t mutex;
 };
 
@@ -183,6 +189,8 @@ struct wayland
     struct zwlr_data_control_manager_v1 *zwlr_data_control_manager_v1;
     struct wl_data_device_manager *wl_data_device_manager;
     struct xdg_toplevel_icon_manager_v1 *xdg_toplevel_icon_manager_v1;
+    struct zxdg_exporter_v2 *zxdg_exporter_v2;
+    struct xdg_activation_v1 *xdg_activation_v1;
     struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1;
     struct wp_pointer_warp_v1 *wp_pointer_warp_v1;
     struct wp_alpha_modifier_v1 *wp_alpha_modifier_v1;
@@ -294,6 +302,8 @@ struct wayland_surface
             struct xdg_surface *xdg_surface;
             struct xdg_toplevel *xdg_toplevel;
             struct xdg_toplevel_icon_v1 *xdg_toplevel_icon;
+            struct zxdg_exported_v2 *zxdg_exported_v2;
+            RTL_ATOM exported_handle_atom;
         };
         struct
         {
@@ -331,6 +341,7 @@ void wayland_output_use_xdg_extension(struct wayland_output *output);
 extern const struct wp_color_manager_v1_listener color_manager_listener;
 void color_management_init(void);
 
+double wayland_get_primary_scale(void);
 struct wayland_surface *wayland_surface_create(HWND hwnd);
 void wayland_surface_destroy(struct wayland_surface *surface);
 void wayland_surface_make_toplevel(struct wayland_surface *surface);
@@ -388,10 +399,13 @@ struct wayland_win_data
     struct wayland_client_surface *client_surface;
     /* window rects, relative to parent client area */
     struct window_rects rects;
+    RECT normal_rect;
+    BOOL has_normal_rect;
     BOOL is_fullscreen;
     BOOL resizeable;
     BOOL managed;
     BOOL layered_attribs_set;
+    BOOL shaped;
 };
 
 struct wayland_win_data *wayland_win_data_get(HWND hwnd);
@@ -458,6 +472,7 @@ RGNDATA *get_region_data(HRGN region);
  *          USER driver functions
  */
 
+void WAYLAND_ActivateWindow(HWND hwnd, HWND previous);
 LRESULT WAYLAND_ClipboardWindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset);
 LRESULT WAYLAND_DesktopWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);

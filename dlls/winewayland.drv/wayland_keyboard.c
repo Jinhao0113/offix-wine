@@ -789,6 +789,7 @@ static void keyboard_handle_enter(void *private, struct wl_keyboard *wl_keyboard
     struct wayland_keyboard *keyboard = &process_wayland.keyboard;
     struct wayland_surface *surface;
     struct wayland_win_data *data;
+    BOOL ime;
     HWND hwnd;
 
     InterlockedExchange(&process_wayland.input_serial, serial);
@@ -804,8 +805,10 @@ static void keyboard_handle_enter(void *private, struct wl_keyboard *wl_keyboard
     keyboard->focused_hwnd = hwnd;
     pthread_mutex_unlock(&keyboard->mutex);
 
-    NtUserPostMessage(keyboard->focused_hwnd, WM_INPUTLANGCHANGEREQUEST, 0 /*FIXME*/,
-                      (LPARAM)keyboard_hkl);
+    pthread_mutex_lock(&process_wayland.text_input.mutex);
+    ime = process_wayland.text_input.focused_hwnd == hwnd;
+    pthread_mutex_unlock(&process_wayland.text_input.mutex);
+    activate_keyboard_hkl(hwnd, ime);
 
     if (!(data = wayland_win_data_get(hwnd))) return;
 

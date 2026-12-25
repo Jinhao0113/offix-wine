@@ -24,16 +24,21 @@
 
 #include "config.h"
 
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "ntstatus.h"
+#include "winternl.h"
 
 #include "waylanddrv.h"
 
 char *process_name = NULL;
+char *process_app_id = NULL;
 
 static const struct user_driver_funcs waylanddrv_funcs =
 {
+    .pActivateWindow = WAYLAND_ActivateWindow,
     .pClipboardWindowProc = WAYLAND_ClipboardWindowProc,
     .pClipCursor = WAYLAND_ClipCursor,
     .pDesktopWindowProc = WAYLAND_DesktopWindowProc,
@@ -87,6 +92,116 @@ static void wayland_init_process_name(void)
     }
 }
 
+static ULONG ascii_to_wstr(WCHAR *dst, const char *src)
+{
+    ULONG i = 0;
+    while (src[i])
+    {
+        dst[i] = (unsigned char)src[i];
+        i++;
+    }
+    dst[i] = 0;
+    return i;
+}
+
+static HKEY reg_open_subkey(HKEY root, const WCHAR *name, ULONG name_chars)
+{
+    UNICODE_STRING nameW = { name_chars * sizeof(WCHAR), name_chars * sizeof(WCHAR), (WCHAR *)name };
+    OBJECT_ATTRIBUTES attr = { sizeof(attr), root, &nameW };
+    HANDLE ret = 0;
+
+    return NtOpenKeyEx(&ret, MAXIMUM_ALLOWED, &attr, 0) ? 0 : ret;
+}
+
+static char *query_reg_utf8(HKEY hkey, const char *value_name)
+{
+    WCHAR valW[64];
+    ULONG val_chars = ascii_to_wstr(valW, value_name);
+    UNICODE_STRING nameW = { val_chars * sizeof(WCHAR), val_chars * sizeof(WCHAR), valW };
+    char buf[1024];
+    KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
+    ULONG size = sizeof(buf), utf8_size = 0;
+    char *out;
+
+    if (NtQueryValueKey(hkey, &nameW, KeyValuePartialInformation, info, size, &size))
+        return NULL;
+    if (info->Type != REG_SZ || info->DataLength < sizeof(WCHAR))
+        return NULL;
+    if (RtlUnicodeToUTF8N(NULL, 0, &utf8_size, (const WCHAR *)info->Data, info->DataLength))
+        return NULL;
+    if (!(out = malloc(utf8_size + 1)))
+        return NULL;
+    RtlUnicodeToUTF8N(out, utf8_size, &utf8_size, (const WCHAR *)info->Data, info->DataLength);
+    out[utf8_size] = '\0';
+    if (!out[0])
+    {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+static void wayland_init_app_id(void)
+{
+    const char *env_id = getenv("OFFICE_WAYLAND_APP_ID");
+    char sid_buf[256], sub_buf[384];
+    WCHAR pathW[384];
+    DWORD_PTR sid_data[(sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE) / sizeof(DWORD_PTR)];
+    DWORD i, len = sizeof(sid_data);
+    HKEY hkcu = 0, subkey;
+
+    if (env_id && env_id[0])
+    {
+        process_app_id = strdup(env_id);
+        return;
+    }
+
+    if (!NtQueryInformationToken(GetCurrentThreadEffectiveToken(), TokenUser, sid_data, len, &len))
+    {
+        SID *sid = ((TOKEN_USER *)sid_data)->User.Sid;
+        int n = snprintf(sid_buf, sizeof(sid_buf), "\\Registry\\User\\S-%u-%u", sid->Revision,
+                         MAKELONG(MAKEWORD(sid->IdentifierAuthority.Value[5],
+                                           sid->IdentifierAuthority.Value[4]),
+                                  MAKEWORD(sid->IdentifierAuthority.Value[3],
+                                           sid->IdentifierAuthority.Value[2])));
+        for (i = 0; i < sid->SubAuthorityCount && n > 0 && (size_t)n < sizeof(sid_buf); i++)
+            n += snprintf(sid_buf + n, sizeof(sid_buf) - n, "-%u", sid->SubAuthority[i]);
+        if (n > 0 && (size_t)n < sizeof(sid_buf))
+            hkcu = reg_open_subkey(NULL, pathW, ascii_to_wstr(pathW, sid_buf));
+    }
+
+    if (hkcu)
+    {
+        if (process_name)
+        {
+            snprintf(sub_buf, sizeof(sub_buf), "Software\\Wine\\AppDefaults\\%s\\Wayland Driver", process_name);
+            if ((subkey = reg_open_subkey(hkcu, pathW, ascii_to_wstr(pathW, sub_buf))))
+            {
+                process_app_id = query_reg_utf8(subkey, "AppId");
+                NtClose(subkey);
+            }
+        }
+        if (!process_app_id && (subkey = reg_open_subkey(hkcu, pathW, ascii_to_wstr(pathW, "Software\\Wine\\Wayland Driver"))))
+        {
+            process_app_id = query_reg_utf8(subkey, "AppId");
+            NtClose(subkey);
+        }
+        NtClose(hkcu);
+    }
+
+    if (!process_app_id && process_name && getenv("OFFICE_WAYLAND"))
+    {
+        if (!strcmp(process_name, "winword.exe"))
+            process_app_id = strdup("office-for-linux-word");
+        else if (!strcmp(process_name, "excel.exe"))
+            process_app_id = strdup("office-for-linux-excel");
+        else if (!strcmp(process_name, "powerpnt.exe"))
+            process_app_id = strdup("office-for-linux-powerpoint");
+        else if (!strcmp(process_name, "winecfg.exe"))
+            process_app_id = strdup("office-for-linux-settings");
+    }
+}
+
 static NTSTATUS waylanddrv_unix_init(void *arg)
 {
     /* Set the user driver functions now so that they are available during
@@ -94,6 +209,7 @@ static NTSTATUS waylanddrv_unix_init(void *arg)
     __wine_set_user_driver(&waylanddrv_funcs, WINE_GDI_DRIVER_VERSION);
 
     wayland_init_process_name();
+    wayland_init_app_id();
 
     if (!wayland_process_init()) goto err;
 

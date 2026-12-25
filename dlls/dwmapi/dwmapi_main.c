@@ -40,6 +40,7 @@ enum office_win_kind
 };
 
 static const WCHAR office_orig_proc_prop[] = L"__office_border_orig_proc";
+static const WCHAR office_orig_proc_outer_prop[] = L"__office_border_orig_proc_outer";
 static DWORD office_hook_tls = TLS_OUT_OF_INDEXES;
 static BOOL office_border_fix_enabled;
 
@@ -118,9 +119,10 @@ static LRESULT CALLBACK office_bordereffect_wndproc(HWND hwnd, UINT msg, WPARAM 
                 : DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
-static LRESULT CALLBACK office_frame_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+static LRESULT office_frame_wndproc_impl(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam,
+                                         const WCHAR *prop, WNDPROC self_proc)
 {
-    WNDPROC orig = (WNDPROC)GetPropW(hwnd, office_orig_proc_prop);
+    WNDPROC orig = (WNDPROC)GetPropW(hwnd, prop);
 
     switch (msg)
     {
@@ -141,7 +143,9 @@ static LRESULT CALLBACK office_frame_wndproc(HWND hwnd, UINT msg, WPARAM wparam,
             HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             MONITORINFO mi;
             mi.cbSize = sizeof(mi);
-            if (mon && GetMonitorInfoW(mon, &mi) && IntersectRect(&clipped, &orig_rect, &mi.rcWork))
+            if (mon && GetMonitorInfoW(mon, &mi) &&
+                (orig_rect.left < mi.rcWork.left || orig_rect.top < mi.rcWork.top) &&
+                IntersectRect(&clipped, &orig_rect, &mi.rcWork))
                 target = clipped;
         }
 
@@ -159,34 +163,70 @@ static LRESULT CALLBACK office_frame_wndproc(HWND hwnd, UINT msg, WPARAM wparam,
             return 0;
         break;
     case WM_NCDESTROY:
-        RemovePropW(hwnd, office_orig_proc_prop);
-        if (orig)
-        {
+        RemovePropW(hwnd, prop);
+        if (orig && (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == self_proc)
             SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)orig);
-            return CallWindowProcW(orig, hwnd, msg, wparam, lparam);
-        }
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
+        return orig ? CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+                    : DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
     return orig ? CallWindowProcW(orig, hwnd, msg, wparam, lparam)
                 : DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
+static LRESULT CALLBACK office_frame_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    return office_frame_wndproc_impl(hwnd, msg, wparam, lparam,
+                                     office_orig_proc_prop, office_frame_wndproc);
+}
+
+static LRESULT CALLBACK office_frame_wndproc_outer(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    return office_frame_wndproc_impl(hwnd, msg, wparam, lparam,
+                                     office_orig_proc_outer_prop, office_frame_wndproc_outer);
+}
+
 static void maybe_attach_office_window(HWND hwnd, BOOL from_create)
 {
     enum office_win_kind kind;
     WNDPROC target_proc, prev;
+    const WCHAR *prop;
 
     if (!office_border_fix_enabled || !hwnd)
-        return;
-    if (GetPropW(hwnd, office_orig_proc_prop))
         return;
 
     kind = get_office_win_kind(hwnd);
     if (kind == OFFICE_WIN_NONE)
         return;
 
-    target_proc = (kind == OFFICE_WIN_BORDEREFFECT) ? office_bordereffect_wndproc : office_frame_wndproc;
+    if (kind == OFFICE_WIN_BORDEREFFECT)
+    {
+        if (GetPropW(hwnd, office_orig_proc_prop))
+            return;
+        target_proc = office_bordereffect_wndproc;
+        prop = office_orig_proc_prop;
+    }
+    else
+    {
+        WNDPROC cur = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if (!cur || cur == office_frame_wndproc || cur == office_frame_wndproc_outer)
+            return;
+        if (!GetPropW(hwnd, office_orig_proc_prop))
+        {
+            target_proc = office_frame_wndproc;
+            prop = office_orig_proc_prop;
+        }
+        else if (!GetPropW(hwnd, office_orig_proc_outer_prop))
+        {
+            target_proc = office_frame_wndproc_outer;
+            prop = office_orig_proc_outer_prop;
+        }
+        else
+        {
+            return;
+        }
+    }
+
     prev = (WNDPROC)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)target_proc);
     if (!prev || prev == target_proc)
     {
@@ -194,7 +234,7 @@ static void maybe_attach_office_window(HWND hwnd, BOOL from_create)
             SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)prev);
         return;
     }
-    SetPropW(hwnd, office_orig_proc_prop, (HANDLE)prev);
+    SetPropW(hwnd, prop, (HANDLE)prev);
 
     if (!from_create)
     {
@@ -224,10 +264,12 @@ static LRESULT CALLBACK office_cbt_proc(int code, WPARAM wparam, LPARAM lparam)
             cbt->lpcs->cy = 0;
             maybe_attach_office_window(hwnd, TRUE);
         }
-        else if (kind == OFFICE_WIN_FRAME)
-        {
-            maybe_attach_office_window(hwnd, TRUE);
-        }
+    }
+    else if (code == HCBT_ACTIVATE && wparam)
+    {
+        HWND hwnd = (HWND)wparam;
+        if (get_office_win_kind(hwnd) == OFFICE_WIN_FRAME)
+            maybe_attach_office_window(hwnd, FALSE);
     }
 
     if (hook == (HHOOK)1) hook = NULL;

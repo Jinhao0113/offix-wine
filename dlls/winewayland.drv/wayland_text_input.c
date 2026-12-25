@@ -97,7 +97,17 @@ static void text_input_enter(void *data, struct zwp_text_input_v3 *zwp_text_inpu
     zwp_text_input_v3_set_content_type(text_input->zwp_text_input_v3,
             ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE,
             ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
-    zwp_text_input_v3_set_cursor_rectangle(text_input->zwp_text_input_v3, 0, 0, 0, 0);
+    if (text_input->has_cursor_rect && text_input->cursor_hwnd == hwnd)
+    {
+        zwp_text_input_v3_set_cursor_rectangle(text_input->zwp_text_input_v3,
+                text_input->cursor_rect.left, text_input->cursor_rect.top,
+                max(1, text_input->cursor_rect.right - text_input->cursor_rect.left),
+                max(1, text_input->cursor_rect.bottom - text_input->cursor_rect.top));
+    }
+    else
+    {
+        zwp_text_input_v3_set_cursor_rectangle(text_input->zwp_text_input_v3, 0, 0, 0, 0);
+    }
     zwp_text_input_v3_commit(text_input->zwp_text_input_v3);
     pthread_mutex_unlock(&text_input->mutex);
 
@@ -254,9 +264,16 @@ BOOL WAYLAND_SetIMECompositionRect(HWND hwnd, RECT rect)
     surface_rect = map_rect_to_surface(surface, rect);
     wayland_win_data_release(data);
 
-    zwp_text_input_v3_set_cursor_rectangle(text_input->zwp_text_input_v3,
-            surface_rect.left, surface_rect.top, surface_rect.right - surface_rect.left,
-            surface_rect.bottom - surface_rect.top);
+    {
+        int w = max(1, surface_rect.right - surface_rect.left);
+        int h = max(1, surface_rect.bottom - surface_rect.top);
+        text_input->cursor_hwnd = hwnd;
+        SetRect(&text_input->cursor_rect, surface_rect.left, surface_rect.top,
+                surface_rect.left + w, surface_rect.top + h);
+        text_input->has_cursor_rect = TRUE;
+        zwp_text_input_v3_set_cursor_rectangle(text_input->zwp_text_input_v3,
+                surface_rect.left, surface_rect.top, w, h);
+    }
     zwp_text_input_v3_commit(text_input->zwp_text_input_v3);
 
     pthread_mutex_unlock(&text_input->mutex);

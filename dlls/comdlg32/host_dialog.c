@@ -606,12 +606,16 @@ static char *send_modal_rpc(HWND owner, char *req, size_t req_len, const char *h
 static void format_parent_window(HWND owner, char *out, size_t out_len)
 {
     HWND root;
+    ATOM wayland_atom;
     ULONG_PTR xid;
 
     out[0] = '\0';
     if (!owner) return;
     root = GetAncestor(owner, GA_ROOT);
     if (!root) root = owner;
+    wayland_atom = (ATOM)(ULONG_PTR)GetPropW(root, L"__wine_wayland_exported_handle");
+    if (wayland_atom && GlobalGetAtomNameA(wayland_atom, out, (int)out_len))
+        return;
     xid = (ULONG_PTR)GetPropW(root, L"__wine_x11_whole_window");
     if (xid)
         snprintf(out, out_len, "x11:%lx", (unsigned long)xid);
@@ -744,7 +748,7 @@ fail:
 enum host_dialog_status host_dialog_show(const struct host_dialog_params *params,
                                          struct host_dialog_result *res)
 {
-    char host[64], token[256], parent_win[64];
+    char host[64], token[256], parent_win[256];
     unsigned short port;
     struct strbuf sb;
     char *unix_folder = NULL, *resp = NULL;

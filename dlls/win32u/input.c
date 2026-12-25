@@ -2163,8 +2163,7 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
 
         /* send palette messages */
         if (send_message( hwnd, WM_QUERYNEWPALETTE, 0, 0 ))
-            send_message_timeout( HWND_BROADCAST, WM_PALETTEISCHANGING, (WPARAM)hwnd, 0,
-                                  SMTO_ABORTIFHUNG, 2000, FALSE );
+            send_notify_message( HWND_BROADCAST, WM_PALETTEISCHANGING, (WPARAM)hwnd, 0, FALSE );
         if (!is_window(hwnd)) return FALSE;
     }
 
