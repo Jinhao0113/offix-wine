@@ -21,6 +21,7 @@
 
 #define COBJMACROS
 
+#include <math.h>
 #include <stdarg.h>
 
 #include "windef.h"
@@ -278,9 +279,33 @@ static inline DWORD *get_pixel_ptr_32(struct dib_data *dib, int x, int y)
     return (DWORD *)((BYTE*)dib->ptr + y * dib->stride + x * 4);
 }
 
+static WORD srgb_to_lin[256];
+static BYTE lin_to_srgb[4096];
+static LONG gamma_lut_init;
+
+static void ensure_gamma_lut(void)
+{
+    int i;
+
+    if (InterlockedCompareExchange(&gamma_lut_init, 1, 0) != 0)
+    {
+        while (gamma_lut_init < 2) Sleep(0);
+        return;
+    }
+
+    for (i = 0; i < 256; ++i)
+        srgb_to_lin[i] = (WORD)(powf(i / 255.0f, 1.8f) * 4095.0f + 0.5f);
+    for (i = 0; i < 4096; ++i)
+        lin_to_srgb[i] = (BYTE)(powf(i / 4095.0f, 1.0f / 1.8f) * 255.0f + 0.5f);
+    InterlockedExchange(&gamma_lut_init, 2);
+}
+
 static inline BYTE blend_color(BYTE dst, BYTE src, BYTE alpha)
 {
-    return (src * alpha + dst * (255 - alpha) + 127) / 255;
+    unsigned int lin_src = srgb_to_lin[src];
+    unsigned int lin_dst = srgb_to_lin[dst];
+    unsigned int lin_out = (lin_src * alpha + lin_dst * (255 - alpha) + 127) / 255;
+    return lin_to_srgb[lin_out];
 }
 
 static inline DWORD blend_subpixel(BYTE r, BYTE g, BYTE b, DWORD text, const BYTE *alpha)
@@ -302,6 +327,8 @@ static void blit_8(struct dib_data *dib, const BYTE *src, const RECT *rect, DWOR
     DWORD *dst_ptr = get_pixel_ptr_32(dib, rect->left, rect->top);
     int x, y, src_width = rect->right - rect->left;
 
+    ensure_gamma_lut();
+
     for (y = rect->top; y < rect->bottom; y++) {
         for (x = 0; x < src_width; x++) {
             if (!src[x]) continue;
@@ -321,6 +348,8 @@ static void blit_subpixel_888(struct dib_data *dib, int dib_width, const BYTE *s
 {
     DWORD *dst_ptr = get_pixel_ptr_32(dib, rect->left, rect->top);
     int x, y, src_width = rect->right - rect->left;
+
+    ensure_gamma_lut();
 
     for (y = rect->top; y < rect->bottom; y++) {
         for (x = 0; x < src_width; x++) {
@@ -376,6 +405,16 @@ static HRESULT WINAPI rendertarget_DrawGlyphRun(IDWriteBitmapRenderTarget1 *ifac
         return hr;
 
     SetRect(&target_rect, 0, 0, target->size.cx, target->size.cy);
+
+    if (rendermode == DWRITE_RENDERING_MODE1_OUTLINE)
+    {
+        float sx = hypotf(target->m.m11, target->m.m12) * target->ppdip;
+        float sy = hypotf(target->m.m21, target->m.m22) * target->ppdip;
+        float eff_ppem = run->fontEmSize * max(sx, sy);
+
+        if (eff_ppem > 0.0f && eff_ppem <= 320.0f)
+            rendermode = DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC;
+    }
 
     if (rendermode == DWRITE_RENDERING_MODE1_OUTLINE)
     {

@@ -244,6 +244,9 @@ struct d2d_device_context
     DXGI_FORMAT msaa_format;
     struct d2d_bitmap *msaa_target;
     BOOL msaa_dirty;
+
+    ID3D11VertexShader *custom_effect_vs;
+    ID3D11Buffer *custom_effect_vs_cb;
 };
 
 void d2d_render_target_resolve_msaa(ID2D1DeviceContext *iface);
@@ -857,6 +860,9 @@ struct d2d_render_info
 
     unsigned int mask;
     GUID pixel_shader;
+    BYTE *ps_cb_data;
+    UINT32 ps_cb_size;
+    D2D1_INPUT_DESCRIPTION input_desc[8];
 };
 
 struct d2d_transform_node
@@ -908,6 +914,7 @@ struct d2d_effect
 
 HRESULT d2d_effect_create(struct d2d_device_context *context, const CLSID *effect_id,
         ID2D1Effect **effect);
+struct d2d_effect *unsafe_impl_from_ID2D1Effect(ID2D1Effect *iface);
 void d2d_effect_init_properties(struct d2d_effect *effect, struct d2d_effect_properties *properties);
 HRESULT d2d_effect_properties_add(struct d2d_effect_properties *props, const WCHAR *name,
         UINT32 index, D2D1_PROPERTY_TYPE type, const WCHAR *value);

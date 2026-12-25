@@ -112,6 +112,7 @@ MAKE_FUNCPTR(FT_MulFix);
 MAKE_FUNCPTR(FT_New_Face);
 MAKE_FUNCPTR(FT_New_Memory_Face);
 MAKE_FUNCPTR(FT_Outline_Embolden);
+MAKE_FUNCPTR(FT_Outline_EmboldenXY);
 MAKE_FUNCPTR(FT_Outline_Get_Bitmap);
 MAKE_FUNCPTR(FT_Outline_Get_CBox);
 MAKE_FUNCPTR(FT_Outline_Transform);
@@ -1456,6 +1457,7 @@ static BOOL init_freetype(void)
     LOAD_FUNCPTR(FT_New_Face)
     LOAD_FUNCPTR(FT_New_Memory_Face)
     LOAD_FUNCPTR(FT_Outline_Embolden)
+    LOAD_FUNCPTR(FT_Outline_EmboldenXY)
     LOAD_FUNCPTR(FT_Outline_Get_Bitmap)
     LOAD_FUNCPTR(FT_Outline_Get_CBox)
     LOAD_FUNCPTR(FT_Outline_Transform)
@@ -2107,16 +2109,9 @@ static UINT freetype_get_aa_flags( struct gdi_font *font, UINT aa_flags, BOOL an
     case GGO_GRAY4_BITMAP:
     case GGO_GRAY8_BITMAP:
     case WINE_GGO_GRAY16_BITMAP:
-        if ((!antialias_fakes || (!font->fake_bold && !font->fake_italic)) && is_hinting_enabled())
-        {
-            WORD gasp_flags;
-            if (get_gasp_flags( font, &gasp_flags ) && !(gasp_flags & GASP_DOGRAY))
-            {
-                TRACE( "font %s %d aa disabled by GASP\n",
-                       debugstr_w(font->lf.lfFaceName), font->lf.lfHeight );
-                aa_flags = GGO_BITMAP;
-            }
-        }
+        /* Avoid dropping grayscale AA to 1-bit bitmaps due to restrictive legacy GASP tables
+         * (e.g., SimSun, Times New Roman, Symbol at 8-20ppem) when font smoothing is active. */
+        break;
     }
     return aa_flags;
 }
@@ -2322,19 +2317,39 @@ static FT_Matrix *get_transform_matrices( struct gdi_font *font, BOOL vertical, 
     return needs_transform ? matrices : NULL;
 }
 
-static BOOL get_bold_glyph_outline(FT_GlyphSlot glyph, LONG ppem, FT_Glyph_Metrics *metrics)
+static void compute_stem_darkening(LONG ppem, FT_Pos *dx, FT_Pos *dy)
+{
+    float t, s;
+
+    if (ppem <= 0 || ppem >= 48)
+    {
+        *dx = 0;
+        *dy = 0;
+        return;
+    }
+
+    t = 1.0f - (ppem - 10.0f) / 38.0f;
+    if (t > 1.0f) t = 1.0f;
+    if (t < 0.0f) t = 0.0f;
+    s = 0.5f * t * t + 0.5f * t;
+    *dx = (FT_Pos)(s * 18.0f + 0.5f);
+    *dy = (FT_Pos)(s * 11.0f + 0.5f);
+}
+
+static BOOL embolden_glyph_outline_xy(FT_GlyphSlot glyph, FT_Pos dx, FT_Pos dy, FT_Glyph_Metrics *metrics)
 {
     FT_Error err;
-    FT_Pos strength;
     FT_BBox bbox;
 
-    if(glyph->format != FT_GLYPH_FORMAT_OUTLINE)
+    if (glyph->format != FT_GLYPH_FORMAT_OUTLINE)
         return FALSE;
 
-    strength = pFT_MulDiv(ppem, 1 << 6, 24);
-    err = pFT_Outline_Embolden(&glyph->outline, strength);
-    if(err) {
-        TRACE("FT_Ouline_Embolden returns %d\n", err);
+    if (!dx && !dy)
+        return TRUE;
+
+    err = pFT_Outline_EmboldenXY(&glyph->outline, dx, dy);
+    if (err) {
+        TRACE("FT_Outline_EmboldenXY returns %d\n", err);
         return FALSE;
     }
 
@@ -2346,6 +2361,16 @@ static BOOL get_bold_glyph_outline(FT_GlyphSlot glyph, LONG ppem, FT_Glyph_Metri
     metrics->vertBearingX = metrics->horiBearingX - metrics->horiAdvance / 2;
     metrics->vertBearingY = (metrics->vertAdvance - metrics->height) / 2;
     return TRUE;
+}
+
+static BOOL get_bold_glyph_outline(FT_GlyphSlot glyph, LONG ppem, FT_Glyph_Metrics *metrics)
+{
+    FT_Pos strength;
+
+    strength = pFT_MulDiv(ppem, 1 << 6, 40);
+    if (ppem >= 6 && strength < 24)
+        strength = 24;
+    return embolden_glyph_outline_xy(glyph, strength, 0, metrics);
 }
 
 static inline BYTE get_max_level( UINT format )
@@ -3028,7 +3053,7 @@ static unsigned int get_bezier_glyph_outline(FT_Outline *outline, unsigned int b
     return needed;
 }
 
-static FT_Int get_load_flags( UINT format )
+static FT_Int get_load_flags( UINT format, LONG ppem )
 {
     FT_Int load_flags = FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH;
 
@@ -3044,7 +3069,7 @@ static FT_Int get_load_flags( UINT format )
     case GGO_GRAY4_BITMAP:
     case GGO_GRAY8_BITMAP:
     case WINE_GGO_GRAY16_BITMAP:
-        load_flags |= FT_LOAD_TARGET_NORMAL;
+        load_flags |= (ppem >= 20) ? FT_LOAD_NO_HINTING : FT_LOAD_TARGET_LIGHT;
         break;
     case WINE_GGO_HRGB_BITMAP:
     case WINE_GGO_HBGR_BITMAP:
@@ -3071,7 +3096,7 @@ static UINT freetype_get_glyph_outline( struct gdi_font *font, UINT glyph, UINT 
     FT_Glyph_Metrics metrics;
     FT_Error err;
     FT_BBox bbox;
-    FT_Int load_flags = get_load_flags(format);
+    FT_Int load_flags = get_load_flags(format, font->ppem);
     FT_Matrix transform_matrices[3], *matrices = NULL;
     BOOL vertical_metrics;
 
@@ -3104,8 +3129,30 @@ static UINT freetype_get_glyph_outline( struct gdi_font *font, UINT glyph, UINT 
     }
 
     metrics = ft_face->glyph->metrics;
-    if(font->fake_bold) {
-        if (!get_bold_glyph_outline(ft_face->glyph, font->ppem, &metrics) && metrics.width)
+    {
+        BOOL is_aa_bitmap = (format == GGO_GRAY2_BITMAP || format == GGO_GRAY4_BITMAP ||
+                             format == GGO_GRAY8_BITMAP || format == WINE_GGO_GRAY16_BITMAP ||
+                             format == WINE_GGO_HRGB_BITMAP || format == WINE_GGO_HBGR_BITMAP ||
+                             format == WINE_GGO_VRGB_BITMAP || format == WINE_GGO_VBGR_BITMAP);
+        BOOL applied = FALSE;
+
+        if (ft_face->glyph->format == FT_GLYPH_FORMAT_OUTLINE && (is_aa_bitmap || font->fake_bold))
+        {
+            FT_Pos dx = 0, dy = 0;
+
+            if (is_aa_bitmap)
+                compute_stem_darkening(font->ppem, &dx, &dy);
+            if (font->fake_bold)
+            {
+                FT_Pos bx = pFT_MulDiv(font->ppem, 1 << 6, 40);
+                if (font->ppem >= 6 && bx < 24)
+                    bx = 24;
+                dx += bx;
+            }
+            if (dx || dy)
+                applied = embolden_glyph_outline_xy(ft_face->glyph, dx, dy, &metrics);
+        }
+        if (font->fake_bold && !applied && metrics.width)
             metrics.width += 1 << 6;
     }
 

@@ -84,26 +84,101 @@ MAKE_FUNCPTR(FT_Outline_Get_Bitmap);
 MAKE_FUNCPTR(FT_Outline_New);
 MAKE_FUNCPTR(FT_Outline_Transform);
 MAKE_FUNCPTR(FT_Outline_Translate);
+MAKE_FUNCPTR(FT_Set_Char_Size);
 MAKE_FUNCPTR(FT_Set_Pixel_Sizes);
 #undef MAKE_FUNCPTR
 
 #define FaceFromObject(o) ((FT_Face)(ULONG_PTR)(o))
 
-static FT_Size freetype_set_face_size(FT_Face face, FT_UInt emsize)
+static inline FT_Pos round_to_pos(float v)
+{
+    return (FT_Pos)(v >= 0.0f ? v + 0.5f : v - 0.5f);
+}
+
+static float fast_sqrtf(float x)
+{
+    float g;
+    int i;
+
+    if (x <= 0.0f) return 0.0f;
+    g = x > 1.0f ? x * 0.5f : 1.0f;
+    for (i = 0; i < 6; ++i)
+        g = 0.5f * (g + x / g);
+    return g;
+}
+
+static float compute_effective_ppem(float emsize, const MATRIX_2X2 *m)
+{
+    float sx2 = m->m11 * m->m11 + m->m12 * m->m12;
+    float sy2 = m->m21 * m->m21 + m->m22 * m->m22;
+    float max2 = sx2 > sy2 ? sx2 : sy2;
+    return emsize * (max2 > 0.0f ? fast_sqrtf(max2) : 1.0f);
+}
+
+static void compute_stem_darkening(float eff_ppem, FT_Pos *dx, FT_Pos *dy)
+{
+    float t, s;
+
+    if (eff_ppem <= 0.0f || eff_ppem >= 48.0f)
+    {
+        *dx = 0;
+        *dy = 0;
+        return;
+    }
+
+    t = 1.0f - (eff_ppem - 10.0f) / 38.0f;
+    if (t > 1.0f) t = 1.0f;
+    if (t < 0.0f) t = 0.0f;
+    s = 0.5f * t * t + 0.5f * t;
+    *dx = round_to_pos(s * 18.0f);
+    *dy = round_to_pos(s * 11.0f);
+}
+
+static FT_Size freetype_set_face_size(FT_Face face, float emsize)
 {
     FT_Size size;
+    FT_Error err;
 
     if (pFT_New_Size(face, &size)) return NULL;
 
     pFT_Activate_Size(size);
 
-    if (pFT_Set_Pixel_Sizes(face, emsize, emsize))
+    if (FT_IS_SCALABLE(face))
+    {
+        FT_F26Dot6 char_size = (FT_F26Dot6)round_to_pos(emsize * 64.0f);
+        if (char_size < 64) char_size = 64;
+        err = pFT_Set_Char_Size(face, char_size, char_size, 72, 72);
+    }
+    else
+    {
+        FT_UInt px = (FT_UInt)(emsize >= 1.0f ? round_to_pos(emsize) : 1);
+        err = pFT_Set_Pixel_Sizes(face, px, px);
+    }
+
+    if (err)
     {
         pFT_Done_Size(size);
         return NULL;
     }
 
     return size;
+}
+
+static FT_Int freetype_get_load_flags(FT_Face face, unsigned int mode, BOOL needs_transform, float eff_ppem)
+{
+    FT_Int flags = 0;
+
+    if (FT_IS_SCALABLE(face) && (needs_transform || mode != DWRITE_RENDERING_MODE1_ALIASED))
+        flags |= FT_LOAD_NO_BITMAP;
+
+    if (mode == DWRITE_RENDERING_MODE1_ALIASED)
+        flags |= FT_LOAD_TARGET_MONO;
+    else if (eff_ppem >= 20.0f)
+        flags |= FT_LOAD_NO_HINTING;
+    else
+        flags |= FT_LOAD_TARGET_LIGHT;
+
+    return flags;
 }
 
 static BOOL freetype_glyph_has_contours(FT_Face face)
@@ -150,6 +225,7 @@ static NTSTATUS process_attach(void *args)
     LOAD_FUNCPTR(FT_Outline_New)
     LOAD_FUNCPTR(FT_Outline_Transform)
     LOAD_FUNCPTR(FT_Outline_Translate)
+    LOAD_FUNCPTR(FT_Set_Char_Size)
     LOAD_FUNCPTR(FT_Set_Pixel_Sizes)
 #undef LOAD_FUNCPTR
 
@@ -209,7 +285,7 @@ static NTSTATUS get_design_glyph_metrics(void *args)
     FT_Face face = FaceFromObject(params->object);
     FT_Size size;
 
-    if (!(size = freetype_set_face_size(face, params->upem)))
+    if (!(size = freetype_set_face_size(face, (float)params->upem)))
         return STATUS_UNSUCCESSFUL;
 
     if (!pFT_Load_Glyph(face, params->glyph, FT_LOAD_NO_SCALE))
@@ -423,9 +499,11 @@ static int decompose_outline(FT_Outline *ft_outline, struct dwrite_outline *outl
 
 static void embolden_glyph_outline(FT_Outline *outline, FLOAT emsize)
 {
-    FT_Pos strength;
+    FT_Pos strength = round_to_pos(emsize * 64.0f / 40.0f);
 
-    strength = pFT_MulDiv(emsize, 1 << 6, 24);
+    if (emsize >= 6.0f && strength < 24)
+        strength = 24;
+
     pFT_Outline_EmboldenXY(outline, strength, 0);
 }
 
@@ -448,7 +526,7 @@ static NTSTATUS get_glyph_outline(void *args)
     if (!(size = freetype_set_face_size(face, params->emsize)))
         return STATUS_UNSUCCESSFUL;
 
-    if (!pFT_Load_Glyph(face, params->glyph, FT_LOAD_NO_BITMAP))
+    if (!pFT_Load_Glyph(face, params->glyph, FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING))
     {
         FT_Outline *ft_outline = &face->glyph->outline;
         FT_Matrix m;
@@ -533,6 +611,7 @@ static NTSTATUS get_glyph_bbox(void *args)
     FT_Face face = FaceFromObject(params->object);
     FT_Glyph glyph = NULL;
     FT_BBox bbox = { 0 };
+    float eff_ppem;
     BOOL needs_transform;
     FT_Matrix m;
     FT_Size size;
@@ -542,9 +621,10 @@ static NTSTATUS get_glyph_bbox(void *args)
     if (!(size = freetype_set_face_size(face, params->emsize)))
         return STATUS_UNSUCCESSFUL;
 
+    eff_ppem = compute_effective_ppem(params->emsize, &params->m);
     needs_transform = FT_IS_SCALABLE(face) && get_glyph_transform(params->simulations, &params->m, &m);
 
-    if (pFT_Load_Glyph(face, params->glyph, needs_transform ? FT_LOAD_NO_BITMAP : 0))
+    if (pFT_Load_Glyph(face, params->glyph, freetype_get_load_flags(face, params->mode, needs_transform, eff_ppem)))
     {
         WARN("Failed to load glyph %u.\n", params->glyph);
         pFT_Done_Size(size);
@@ -559,6 +639,18 @@ static NTSTATUS get_glyph_bbox(void *args)
 
         /* Includes oblique and user transform. */
         pFT_Glyph_Transform(glyph, &m, NULL);
+    }
+
+    if (glyph->format == FT_GLYPH_FORMAT_OUTLINE && params->mode != DWRITE_RENDERING_MODE1_ALIASED)
+    {
+        FT_Pos dark_x, dark_y;
+        compute_stem_darkening(eff_ppem, &dark_x, &dark_y);
+        if (dark_x || dark_y)
+            pFT_Outline_EmboldenXY(&((FT_OutlineGlyph)glyph)->outline, dark_x, dark_y);
+
+        if (params->subx || params->suby)
+            pFT_Outline_Translate(&((FT_OutlineGlyph)glyph)->outline,
+                    (params->subx & 3) * 16, -((params->suby & 3) * 16));
     }
 
     pFT_Glyph_Get_CBox(glyph, FT_GLYPH_BBOX_PIXELS, &bbox);
@@ -672,6 +764,7 @@ static NTSTATUS get_glyph_bitmap(void *args)
 {
     struct get_glyph_bitmap_params *params = args;
     FT_Face face = FaceFromObject(params->object);
+    float eff_ppem;
     BOOL needs_transform;
     BOOL ret = FALSE;
     FT_Glyph glyph;
@@ -683,9 +776,10 @@ static NTSTATUS get_glyph_bitmap(void *args)
     if (!(size = freetype_set_face_size(face, params->emsize)))
         return STATUS_UNSUCCESSFUL;
 
+    eff_ppem = compute_effective_ppem(params->emsize, &params->m);
     needs_transform = FT_IS_SCALABLE(face) && get_glyph_transform(params->simulations, &params->m, &m);
 
-    if (!pFT_Load_Glyph(face, params->glyph, needs_transform ? FT_LOAD_NO_BITMAP : 0))
+    if (!pFT_Load_Glyph(face, params->glyph, freetype_get_load_flags(face, params->mode, needs_transform, eff_ppem)))
     {
         pFT_Get_Glyph(face->glyph, &glyph);
 
@@ -696,6 +790,18 @@ static NTSTATUS get_glyph_bitmap(void *args)
 
             /* Includes oblique and user transform. */
             pFT_Glyph_Transform(glyph, &m, NULL);
+        }
+
+        if (glyph->format == FT_GLYPH_FORMAT_OUTLINE && params->mode != DWRITE_RENDERING_MODE1_ALIASED)
+        {
+            FT_Pos dark_x, dark_y;
+            compute_stem_darkening(eff_ppem, &dark_x, &dark_y);
+            if (dark_x || dark_y)
+                pFT_Outline_EmboldenXY(&((FT_OutlineGlyph)glyph)->outline, dark_x, dark_y);
+
+            if (params->subx || params->suby)
+                pFT_Outline_Translate(&((FT_OutlineGlyph)glyph)->outline,
+                        (params->subx & 3) * 16, -((params->suby & 3) * 16));
         }
 
         if (params->mode == DWRITE_RENDERING_MODE1_ALIASED)
@@ -723,7 +829,9 @@ static NTSTATUS get_glyph_advance(void *args)
     if (!(size = freetype_set_face_size(face, params->emsize)))
         return STATUS_UNSUCCESSFUL;
 
-    if (!pFT_Load_Glyph(face, params->glyph, params->mode == DWRITE_MEASURING_MODE_NATURAL ? FT_LOAD_NO_HINTING : 0))
+    if (!pFT_Load_Glyph(face, params->glyph,
+            (FT_IS_SCALABLE(face) ? FT_LOAD_NO_BITMAP : 0)
+            | (params->mode == DWRITE_MEASURING_MODE_NATURAL ? FT_LOAD_NO_HINTING : 0)))
     {
         *params->advance = face->glyph->advance.x >> 6;
         *params->has_contours = freetype_glyph_has_contours(face);
@@ -950,6 +1058,9 @@ static NTSTATUS wow64_get_glyph_bbox(void *args)
         UINT64 object;
         ULONG simulations;
         ULONG glyph;
+        ULONG mode;
+        int subx;
+        int suby;
         float emsize;
         MATRIX_2X2 m;
         PTR32 bbox;
@@ -959,6 +1070,9 @@ static NTSTATUS wow64_get_glyph_bbox(void *args)
         params32->object,
         params32->simulations,
         params32->glyph,
+        params32->mode,
+        params32->subx,
+        params32->suby,
         params32->emsize,
         params32->m,
         ULongToPtr(params32->bbox),
@@ -975,6 +1089,8 @@ static NTSTATUS wow64_get_glyph_bitmap(void *args)
         ULONG simulations;
         ULONG glyph;
         ULONG mode;
+        int subx;
+        int suby;
         float emsize;
         MATRIX_2X2 m;
         RECT bbox;
@@ -988,6 +1104,8 @@ static NTSTATUS wow64_get_glyph_bitmap(void *args)
         params32->simulations,
         params32->glyph,
         params32->mode,
+        params32->subx,
+        params32->suby,
         params32->emsize,
         params32->m,
         params32->bbox,

@@ -2545,9 +2545,31 @@ static HRESULT STDMETHODCALLTYPE d2d_effect_context_CreateEffect(ID2D1EffectCont
 static HRESULT STDMETHODCALLTYPE d2d_effect_context_GetMaximumSupportedFeatureLevel(ID2D1EffectContext *iface,
         const D3D_FEATURE_LEVEL *levels, UINT32 level_count, D3D_FEATURE_LEVEL *max_level)
 {
-    FIXME("iface %p, levels %p, level_count %u, max_level %p stub!\n", iface, levels, level_count, max_level);
+    struct d2d_effect_context *effect_context = impl_from_ID2D1EffectContext(iface);
+    D3D_FEATURE_LEVEL dev_level, best = 0;
+    BOOL found = FALSE;
+    UINT32 i;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, levels %p, level_count %u, max_level %p.\n", iface, levels, level_count, max_level);
+
+    if (!levels || !level_count || !max_level)
+        return E_INVALIDARG;
+
+    dev_level = ID3D11Device1_GetFeatureLevel(effect_context->device_context->d3d_device);
+    for (i = 0; i < level_count; ++i)
+    {
+        if (levels[i] <= dev_level && (!found || levels[i] > best))
+        {
+            best = levels[i];
+            found = TRUE;
+        }
+    }
+
+    if (!found)
+        return D2DERR_INSUFFICIENT_DEVICE_CAPABILITIES;
+
+    *max_level = best;
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE d2d_effect_context_CreateTransformNodeFromEffect(ID2D1EffectContext *iface,
@@ -2849,6 +2871,13 @@ void d2d_effect_context_init(struct d2d_effect_context *effect_context, struct d
 static inline struct d2d_effect *impl_from_ID2D1Effect(ID2D1Effect *iface)
 {
     return CONTAINING_RECORD(iface, struct d2d_effect, ID2D1Effect_iface);
+}
+
+struct d2d_effect *unsafe_impl_from_ID2D1Effect(ID2D1Effect *iface)
+{
+    if (!iface)
+        return NULL;
+    return impl_from_ID2D1Effect(iface);
 }
 
 static void d2d_effect_cleanup(struct d2d_effect *effect)
@@ -3489,7 +3518,10 @@ static ULONG STDMETHODCALLTYPE d2d_draw_info_Release(ID2D1DrawInfo *iface)
     TRACE("iface %p refcount %lu.\n", iface, refcount);
 
     if (!refcount)
+    {
+        free(render_info->ps_cb_data);
         free(render_info);
+    }
 
     return refcount;
 }
@@ -3497,17 +3529,23 @@ static ULONG STDMETHODCALLTYPE d2d_draw_info_Release(ID2D1DrawInfo *iface)
 static HRESULT STDMETHODCALLTYPE d2d_draw_info_SetInputDescription(ID2D1DrawInfo *iface,
         UINT32 index, D2D1_INPUT_DESCRIPTION description)
 {
-    FIXME("iface %p, index %u stub.\n", iface, index);
+    struct d2d_render_info *render_info = impl_from_ID2D1DrawInfo(iface);
 
-    return E_NOTIMPL;
+    TRACE("iface %p, index %u, filter %u, level %u.\n",
+            iface, index, description.filter, description.levelOfDetailCount);
+
+    if (index < ARRAY_SIZE(render_info->input_desc))
+        render_info->input_desc[index] = description;
+
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE d2d_draw_info_SetOutputBuffer(ID2D1DrawInfo *iface,
         D2D1_BUFFER_PRECISION precision, D2D1_CHANNEL_DEPTH depth)
 {
-    FIXME("iface %p, precision %u, depth %u stub.\n", iface, precision, depth);
+    WARN("iface %p, precision %u, depth %u stub.\n", iface, precision, depth);
 
-    return E_NOTIMPL;
+    return S_OK;
 }
 
 static void STDMETHODCALLTYPE d2d_draw_info_SetCached(ID2D1DrawInfo *iface, BOOL is_cached)
@@ -3524,25 +3562,42 @@ static void STDMETHODCALLTYPE d2d_draw_info_SetInstructionCountHint(ID2D1DrawInf
 static HRESULT STDMETHODCALLTYPE d2d_draw_info_SetPixelShaderConstantBuffer(ID2D1DrawInfo *iface,
         const BYTE *buffer, UINT32 size)
 {
-    FIXME("iface %p, buffer %p, size %u stub.\n", iface, buffer, size);
+    struct d2d_render_info *render_info = impl_from_ID2D1DrawInfo(iface);
 
-    return E_NOTIMPL;
+    TRACE("iface %p, buffer %p, size %u.\n", iface, buffer, size);
+
+    if (size && !buffer)
+        return E_INVALIDARG;
+
+    free(render_info->ps_cb_data);
+    render_info->ps_cb_data = NULL;
+    render_info->ps_cb_size = 0;
+
+    if (size)
+    {
+        if (!(render_info->ps_cb_data = malloc(size)))
+            return E_OUTOFMEMORY;
+        memcpy(render_info->ps_cb_data, buffer, size);
+        render_info->ps_cb_size = size;
+    }
+
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE d2d_draw_info_SetResourceTexture(ID2D1DrawInfo *iface,
         UINT32 index, ID2D1ResourceTexture *texture)
 {
-    FIXME("iface %p, index %u, texture %p stub.\n", iface, index, texture);
+    WARN("iface %p, index %u, texture %p stub.\n", iface, index, texture);
 
-    return E_NOTIMPL;
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE d2d_draw_info_SetVertexShaderConstantBuffer(ID2D1DrawInfo *iface,
         const BYTE *buffer, UINT32 size)
 {
-    FIXME("iface %p, buffer %p, size %u stub.\n", iface, buffer, size);
+    WARN("iface %p, buffer %p, size %u stub.\n", iface, buffer, size);
 
-    return E_NOTIMPL;
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE d2d_draw_info_SetPixelShader(ID2D1DrawInfo *iface,
@@ -3562,10 +3617,10 @@ static HRESULT STDMETHODCALLTYPE d2d_draw_info_SetVertexProcessing(ID2D1DrawInfo
         const D2D1_BLEND_DESCRIPTION *description, const D2D1_VERTEX_RANGE *range,
         const GUID *shader)
 {
-    FIXME("iface %p, buffer %p, options %#x, description %p, range %p, shader %s stub.\n",
+    WARN("iface %p, buffer %p, options %#x, description %p, range %p, shader %s stub.\n",
             iface, buffer, options, description, range, debugstr_guid(shader));
 
-    return E_NOTIMPL;
+    return S_OK;
 }
 
 static const ID2D1DrawInfoVtbl d2d_draw_info_vtbl =

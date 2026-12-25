@@ -119,7 +119,7 @@ static void d2d_clip_stack_pop(struct d2d_clip_stack *stack)
 static unsigned int d2d_parse_aa_mode(const WCHAR *val)
 {
     if (!val || !val[0])
-        return D2D_AA_SHADER;
+        return D2D_AA_BOTH;
     if (!wcsicmp(val, L"off") || !wcsicmp(val, L"none") || !wcscmp(val, L"0"))
         return D2D_AA_OFF;
     if (!wcsicmp(val, L"shader") || !wcscmp(val, L"1"))
@@ -128,7 +128,7 @@ static unsigned int d2d_parse_aa_mode(const WCHAR *val)
         return D2D_AA_MSAA;
     if (!wcsicmp(val, L"both") || !wcsicmp(val, L"all") || !wcscmp(val, L"3"))
         return D2D_AA_BOTH;
-    return D2D_AA_SHADER;
+    return D2D_AA_BOTH;
 }
 
 static unsigned int d2d_load_aa_flags(void)
@@ -171,7 +171,7 @@ static unsigned int d2d_load_aa_flags(void)
         RegCloseKey(key);
     }
 
-    return D2D_AA_SHADER;
+    return D2D_AA_BOTH;
 }
 
 static void d2d_device_context_release_msaa_targets(struct d2d_device_context *context)
@@ -617,6 +617,10 @@ static ULONG STDMETHODCALLTYPE d2d_device_context_inner_Release(IUnknown *iface)
         if (context->text_rendering_params)
             IDWriteRenderingParams_Release(context->text_rendering_params);
         d2d_device_context_release_msaa(context);
+        if (context->custom_effect_vs_cb)
+            ID3D11Buffer_Release(context->custom_effect_vs_cb);
+        if (context->custom_effect_vs)
+            ID3D11VertexShader_Release(context->custom_effect_vs);
         if (context->bs)
             ID3D11BlendState_Release(context->bs);
         if (context->rs_msaa)
@@ -1869,6 +1873,29 @@ static HRESULT d2d_device_context_get_glyph_run_analysis(struct d2d_device_conte
     return S_OK;
 }
 
+static BYTE d2d_text_gamma_dark[256];
+static BYTE d2d_text_gamma_light[256];
+static LONG d2d_text_gamma_init;
+
+static void ensure_d2d_text_gamma_luts(void)
+{
+    int i;
+
+    if (InterlockedCompareExchange(&d2d_text_gamma_init, 1, 0) != 0)
+    {
+        while (d2d_text_gamma_init < 2) Sleep(0);
+        return;
+    }
+
+    for (i = 0; i < 256; ++i)
+    {
+        float a = i / 255.0f;
+        d2d_text_gamma_dark[i]  = (BYTE)((1.0f - powf(1.0f - a, 1.0f / 1.8f)) * 255.0f + 0.5f);
+        d2d_text_gamma_light[i] = (BYTE)(powf(a, 1.0f / 1.8f) * 255.0f + 0.5f);
+    }
+    InterlockedExchange(&d2d_text_gamma_init, 2);
+}
+
 static BOOL d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *context,
         D2D1_POINT_2F baseline_origin, const DWRITE_GLYPH_RUN *glyph_run, ID2D1Brush *brush,
         DWRITE_RENDERING_MODE rendering_mode, DWRITE_MEASURING_MODE measuring_mode,
@@ -1952,6 +1979,31 @@ static BOOL d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
     {
         ERR("Failed to create alpha texture, hr %#lx.\n", hr);
         goto done;
+    }
+
+    if (rendering_mode != DWRITE_RENDERING_MODE_ALIASED)
+    {
+        const struct d2d_brush *brush_impl = unsafe_impl_from_ID2D1Brush(brush);
+        float lum = 0.5f;
+        unsigned int w_light, w_dark;
+        BYTE lut[256];
+        size_t k;
+
+        if (brush_impl && brush_impl->type == D2D_BRUSH_TYPE_SOLID)
+        {
+            const D2D1_COLOR_F *c = &brush_impl->u.solid.color;
+            lum = 0.2126f * c->r + 0.7152f * c->g + 0.0722f * c->b;
+            if (lum < 0.0f) lum = 0.0f;
+            else if (lum > 1.0f) lum = 1.0f;
+        }
+
+        ensure_d2d_text_gamma_luts();
+        w_light = (unsigned int)(lum * 256.0f + 0.5f);
+        w_dark = 256 - w_light;
+        for (k = 0; k < 256; ++k)
+            lut[k] = (BYTE)((d2d_text_gamma_dark[k] * w_dark + d2d_text_gamma_light[k] * w_light + 128) >> 8);
+        for (k = 0; k < opacity_values_size; ++k)
+            opacity_values[k] = lut[opacity_values[k]];
     }
 
     bitmap_desc.pixelFormat.format = DXGI_FORMAT_A8_UNORM;
@@ -3560,6 +3612,401 @@ static const ID2D1CommandSinkVtbl d2d_cl_sink_vtbl =
     d2d_cl_sink_PopLayer,
 };
 
+static BOOL d2d_device_context_draw_custom_effect(struct d2d_device_context *context,
+        ID2D1Effect *effect, const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect,
+        D2D1_INTERPOLATION_MODE interpolation_mode, D2D1_COMPOSITE_MODE composite_mode,
+        unsigned int depth, float opacity_scale)
+{
+    static const char custom_effect_vs_code[] =
+        "cbuffer vs_cb : register(b0)\n"
+        "{\n"
+        "    float4 rect_ndc;\n"
+        "    float4 rect_scene;\n"
+        "    float4 uv_params;\n"
+        "};\n"
+        "struct vs_out\n"
+        "{\n"
+        "    float4 pos   : SV_POSITION;\n"
+        "    float4 scene : SCENE_POSITION;\n"
+        "    float4 uv0   : TEXCOORD0;\n"
+        "};\n"
+        "vs_out main(uint id : SV_VertexID)\n"
+        "{\n"
+        "    vs_out o;\n"
+        "    float u = (id & 1) ? 1.0f : 0.0f;\n"
+        "    float v = (id & 2) ? 1.0f : 0.0f;\n"
+        "    o.pos = float4(lerp(rect_ndc.x, rect_ndc.z, u), lerp(rect_ndc.y, rect_ndc.w, v), 0.0f, 1.0f);\n"
+        "    o.scene = float4(lerp(rect_scene.x, rect_scene.z, u), lerp(rect_scene.y, rect_scene.w, v), 0.0f, 1.0f);\n"
+        "    o.uv0 = float4(u, v, uv_params.x, uv_params.y);\n"
+        "    return o;\n"
+        "}\n";
+    struct d2d_effect *eff;
+    struct d2d_render_info *ri;
+    ID3D11PixelShader *ps = NULL;
+    ID3D11Texture2D *scratch_tex = NULL;
+    IDXGISurface *dxgi_surface = NULL;
+    ID3D11ShaderResourceView *input_srv = NULL;
+    ID2D1Bitmap1 *scratch_bmp = NULL;
+    ID3D11Buffer *ps_cb = NULL;
+    ID3D11SamplerState **sampler;
+    ID2D1Image *input0 = NULL;
+    IUnknown *saved_target = NULL;
+    D2D1_DRAWING_STATE_DESCRIPTION1 saved_state;
+    D2D1_RECT_F stack_clips[16], *saved_clips = NULL;
+    size_t saved_clip_count = 0;
+    D2D1_BITMAP_PROPERTIES1 bmp_desc;
+    D3D11_TEXTURE2D_DESC tex_desc;
+    D3D11_BUFFER_DESC cb_desc;
+    D3D11_RECT scissor;
+    D3D11_VIEWPORT vp;
+    int off_x = 0, off_y = 0, scratch_w, scratch_h;
+    int target_w, target_h;
+    unsigned int interp;
+    BOOL ret = FALSE;
+    HRESULT hr;
+
+    if (context->target.type != D2D_TARGET_BITMAP || !context->target.bitmap || !context->target.bitmap->rtv)
+        return FALSE;
+
+    eff = unsafe_impl_from_ID2D1Effect(effect);
+    if (!eff || !eff->impl || !eff->graph || !eff->graph->output || !eff->graph->output->render_info)
+        return FALSE;
+
+    hr = ID2D1EffectImpl_PrepareForRender(eff->impl, D2D1_CHANGE_TYPE_PROPERTIES | D2D1_CHANGE_TYPE_CONTEXT);
+    if (FAILED(hr))
+    {
+        WARN("PrepareForRender failed for effect %p, hr %#lx.\n", effect, hr);
+        return FALSE;
+    }
+
+    ri = eff->graph && eff->graph->output ? eff->graph->output->render_info : NULL;
+    if (!ri || !(ri->mask & D2D_RENDER_INFO_PIXEL_SHADER))
+        return FALSE;
+
+    if (!d2d_device_get_indexed_object(&context->device->shaders, &ri->pixel_shader, (IUnknown **)&ps) || !ps)
+    {
+        WARN("Pixel shader %s not found for effect %p.\n", debugstr_guid(&ri->pixel_shader), effect);
+        return FALSE;
+    }
+
+    if (!context->custom_effect_vs)
+    {
+        ID3D10Blob *compiled = NULL;
+        if (FAILED(hr = D3DCompile(custom_effect_vs_code, sizeof(custom_effect_vs_code) - 1,
+                "custom_effect_vs", NULL, NULL, "main", "vs_4_0", 0, 0, &compiled, NULL)))
+        {
+            WARN("Failed to compile custom effect VS, hr %#lx.\n", hr);
+            goto done;
+        }
+        hr = ID3D11Device1_CreateVertexShader(context->d3d_device,
+                ID3D10Blob_GetBufferPointer(compiled), ID3D10Blob_GetBufferSize(compiled),
+                NULL, &context->custom_effect_vs);
+        ID3D10Blob_Release(compiled);
+        if (FAILED(hr))
+        {
+            WARN("Failed to create custom effect VS, hr %#lx.\n", hr);
+            goto done;
+        }
+    }
+
+    if (!context->custom_effect_vs_cb)
+    {
+        memset(&cb_desc, 0, sizeof(cb_desc));
+        cb_desc.ByteWidth = 48;
+        cb_desc.Usage = D3D11_USAGE_DYNAMIC;
+        cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cb_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(hr = ID3D11Device1_CreateBuffer(context->d3d_device, &cb_desc, NULL,
+                &context->custom_effect_vs_cb)))
+        {
+            WARN("Failed to create custom effect VS CB, hr %#lx.\n", hr);
+            goto done;
+        }
+    }
+
+    target_w = (int)context->pixel_size.width;
+    target_h = (int)context->pixel_size.height;
+    if (target_w <= 0 || target_h <= 0)
+        goto done;
+
+    scratch_w = target_w;
+    scratch_h = target_h;
+    if (context->clip_stack.count > 0)
+    {
+        const D2D1_RECT_F *clip = &context->clip_stack.stack[context->clip_stack.count - 1];
+        int l = (int)floorf(clip->left);
+        int t = (int)floorf(clip->top);
+        int r = (int)ceilf(clip->right);
+        int b = (int)ceilf(clip->bottom);
+        if (l < 0) l = 0;
+        if (t < 0) t = 0;
+        if (r > target_w) r = target_w;
+        if (b > target_h) b = target_h;
+        off_x = l;
+        off_y = t;
+        scratch_w = r - l;
+        scratch_h = b - t;
+    }
+
+    if (scratch_w <= 0 || scratch_h <= 0)
+    {
+        ret = TRUE;
+        goto done;
+    }
+    if (scratch_w > 8192 || scratch_h > 8192)
+        goto done;
+
+    memset(&tex_desc, 0, sizeof(tex_desc));
+    tex_desc.Width = scratch_w;
+    tex_desc.Height = scratch_h;
+    tex_desc.MipLevels = 1;
+    tex_desc.ArraySize = 1;
+    tex_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    tex_desc.SampleDesc.Count = 1;
+    tex_desc.SampleDesc.Quality = 0;
+    tex_desc.Usage = D3D11_USAGE_DEFAULT;
+    tex_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    if (FAILED(hr = ID3D11Device1_CreateTexture2D(context->d3d_device, &tex_desc, NULL, &scratch_tex)))
+    {
+        WARN("Failed to create scratch texture %dx%d, hr %#lx.\n", scratch_w, scratch_h, hr);
+        goto done;
+    }
+
+    if (FAILED(hr = ID3D11Device1_CreateShaderResourceView(context->d3d_device,
+            (ID3D11Resource *)scratch_tex, NULL, &input_srv)))
+    {
+        WARN("Failed to create scratch SRV, hr %#lx.\n", hr);
+        goto done;
+    }
+
+    if (FAILED(hr = ID3D11Texture2D_QueryInterface(scratch_tex, &IID_IDXGISurface, (void **)&dxgi_surface)))
+    {
+        WARN("Failed to query IDXGISurface, hr %#lx.\n", hr);
+        goto done;
+    }
+
+    memset(&bmp_desc, 0, sizeof(bmp_desc));
+    bmp_desc.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    bmp_desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    bmp_desc.dpiX = context->desc.dpiX;
+    bmp_desc.dpiY = context->desc.dpiY;
+    bmp_desc.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+
+    if (FAILED(hr = d2d_device_context_CreateBitmapFromDxgiSurface(&context->ID2D1DeviceContext6_iface,
+            dxgi_surface, &bmp_desc, &scratch_bmp)))
+    {
+        WARN("Failed to create scratch D2D bitmap, hr %#lx.\n", hr);
+        goto done;
+    }
+
+    if (ID2D1Effect_GetInputCount(effect) >= 1)
+        ID2D1Effect_GetInput(effect, 0, &input0);
+
+    if (input0)
+    {
+        static const D2D1_COLOR_F zero_color = { 0.0f, 0.0f, 0.0f, 0.0f };
+        float sx, sy;
+
+        d2d_device_context_resolve_msaa(context);
+
+        saved_target = context->target.object;
+        IUnknown_AddRef(saved_target);
+        saved_state = context->drawing_state;
+        saved_clip_count = context->clip_stack.count;
+        if (saved_clip_count > 0)
+        {
+            saved_clips = (saved_clip_count <= ARRAY_SIZE(stack_clips)) ? stack_clips
+                    : malloc(saved_clip_count * sizeof(*saved_clips));
+            if (!saved_clips)
+            {
+                IUnknown_Release(saved_target);
+                saved_target = NULL;
+                goto done;
+            }
+            memcpy(saved_clips, context->clip_stack.stack, saved_clip_count * sizeof(*saved_clips));
+        }
+        context->clip_stack.count = 0;
+
+        d2d_device_context_SetTarget(&context->ID2D1DeviceContext6_iface, (ID2D1Image *)scratch_bmp);
+        d2d_device_context_Clear(&context->ID2D1DeviceContext6_iface, &zero_color);
+
+        sx = (saved_state.unitMode == D2D1_UNIT_MODE_PIXELS) ? 1.0f : d2d_context_dpi_x(context) / 96.0f;
+        sy = (saved_state.unitMode == D2D1_UNIT_MODE_PIXELS) ? 1.0f : d2d_context_dpi_y(context) / 96.0f;
+        if (sx == 0.0f) sx = 1.0f;
+        if (sy == 0.0f) sy = 1.0f;
+        context->drawing_state.transform._31 -= (float)off_x / sx;
+        context->drawing_state.transform._32 -= (float)off_y / sy;
+
+        d2d_device_context_draw_image_internal(&context->ID2D1DeviceContext6_iface, input0,
+                target_offset, image_rect, interpolation_mode, D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                depth + 1, 1.0f);
+
+        d2d_device_context_resolve_msaa(context);
+        d2d_device_context_SetTarget(&context->ID2D1DeviceContext6_iface, (ID2D1Image *)saved_target);
+        IUnknown_Release(saved_target);
+        saved_target = NULL;
+
+        context->drawing_state = saved_state;
+        if (saved_clip_count > 0)
+        {
+            memcpy(context->clip_stack.stack, saved_clips, saved_clip_count * sizeof(*saved_clips));
+            context->clip_stack.count = saved_clip_count;
+            if (saved_clips != stack_clips)
+                free(saved_clips);
+            saved_clips = NULL;
+        }
+    }
+
+    if (ri->ps_cb_size > 0 && ri->ps_cb_data)
+    {
+        UINT32 cb_aligned = (ri->ps_cb_size + 15u) & ~15u;
+        BYTE *cb_padded = calloc(1, cb_aligned);
+        D3D11_SUBRESOURCE_DATA init_data;
+
+        if (!cb_padded)
+            goto done;
+        memcpy(cb_padded, ri->ps_cb_data, ri->ps_cb_size);
+
+        memset(&cb_desc, 0, sizeof(cb_desc));
+        cb_desc.ByteWidth = cb_aligned;
+        cb_desc.Usage = D3D11_USAGE_IMMUTABLE;
+        cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        memset(&init_data, 0, sizeof(init_data));
+        init_data.pSysMem = cb_padded;
+        hr = ID3D11Device1_CreateBuffer(context->d3d_device, &cb_desc, &init_data, &ps_cb);
+        free(cb_padded);
+        if (FAILED(hr))
+        {
+            WARN("Failed to create custom effect PS CB, hr %#lx.\n", hr);
+            goto done;
+        }
+    }
+
+    interp = (ri->input_desc[0].filter == D2D1_FILTER_MIN_MAG_MIP_POINT) ? 0 : 1;
+    sampler = &context->sampler_states[interp][0][0];
+    if (!*sampler)
+    {
+        D3D11_SAMPLER_DESC sd;
+        memset(&sd, 0, sizeof(sd));
+        sd.Filter = interp ? D3D11_FILTER_MIN_MAG_MIP_LINEAR : D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(hr = ID3D11Device1_CreateSamplerState(context->d3d_device, &sd, sampler)))
+        {
+            WARN("Failed to create custom effect sampler, hr %#lx.\n", hr);
+            goto done;
+        }
+    }
+
+    d2d_device_context_resolve_msaa(context);
+
+    {
+        ID3D11DeviceContext1 *d3d_ctx;
+        ID3DDeviceContextState *prev_state = NULL;
+        ID3D11ShaderResourceView *null_srv = NULL;
+        D3D11_MAPPED_SUBRESOURCE mapped;
+
+        if (context->cs)
+            EnterCriticalSection(context->cs);
+
+        ID3D11Device1_GetImmediateContext1(context->d3d_device, &d3d_ctx);
+        ID3D11DeviceContext1_SwapDeviceContextState(d3d_ctx, context->d3d_state, &prev_state);
+
+        if (SUCCEEDED(ID3D11DeviceContext1_Map(d3d_ctx, (ID3D11Resource *)context->custom_effect_vs_cb,
+                0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+        {
+            float *f = (float *)mapped.pData;
+            f[0] = 2.0f * (float)off_x / (float)target_w - 1.0f;
+            f[1] = 1.0f - 2.0f * (float)off_y / (float)target_h;
+            f[2] = 2.0f * (float)(off_x + scratch_w) / (float)target_w - 1.0f;
+            f[3] = 1.0f - 2.0f * (float)(off_y + scratch_h) / (float)target_h;
+            f[4] = (float)off_x;
+            f[5] = (float)off_y;
+            f[6] = (float)(off_x + scratch_w);
+            f[7] = (float)(off_y + scratch_h);
+            f[8] = 1.0f / (float)scratch_w;
+            f[9] = 1.0f / (float)scratch_h;
+            f[10] = 0.0f;
+            f[11] = 0.0f;
+            ID3D11DeviceContext1_Unmap(d3d_ctx, (ID3D11Resource *)context->custom_effect_vs_cb, 0);
+        }
+
+        vp.TopLeftX = 0.0f;
+        vp.TopLeftY = 0.0f;
+        vp.Width = (float)target_w;
+        vp.Height = (float)target_h;
+        vp.MinDepth = 0.0f;
+        vp.MaxDepth = 1.0f;
+        ID3D11DeviceContext1_RSSetViewports(d3d_ctx, 1, &vp);
+
+        if (context->clip_stack.count > 0)
+        {
+            const D2D1_RECT_F *clip = &context->clip_stack.stack[context->clip_stack.count - 1];
+            scissor.left = ceilf(clip->left - 0.5f);
+            scissor.top = ceilf(clip->top - 0.5f);
+            scissor.right = ceilf(clip->right - 0.5f);
+            scissor.bottom = ceilf(clip->bottom - 0.5f);
+        }
+        else
+        {
+            scissor.left = 0;
+            scissor.top = 0;
+            scissor.right = target_w;
+            scissor.bottom = target_h;
+        }
+        ID3D11DeviceContext1_RSSetScissorRects(d3d_ctx, 1, &scissor);
+        ID3D11DeviceContext1_RSSetState(d3d_ctx, context->rs);
+        ID3D11DeviceContext1_OMSetRenderTargets(d3d_ctx, 1, &context->target.bitmap->rtv, NULL);
+        ID3D11DeviceContext1_OMSetBlendState(d3d_ctx, context->bs, NULL, D3D11_DEFAULT_SAMPLE_MASK);
+
+        ID3D11DeviceContext1_IASetInputLayout(d3d_ctx, NULL);
+        ID3D11DeviceContext1_IASetPrimitiveTopology(d3d_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        ID3D11DeviceContext1_VSSetShader(d3d_ctx, context->custom_effect_vs, NULL, 0);
+        ID3D11DeviceContext1_VSSetConstantBuffers(d3d_ctx, 0, 1, &context->custom_effect_vs_cb);
+        ID3D11DeviceContext1_PSSetShader(d3d_ctx, ps, NULL, 0);
+        ID3D11DeviceContext1_PSSetShaderResources(d3d_ctx, 0, 1, &input_srv);
+        ID3D11DeviceContext1_PSSetSamplers(d3d_ctx, 0, 1, sampler);
+        if (ps_cb)
+            ID3D11DeviceContext1_PSSetConstantBuffers(d3d_ctx, 0, 1, &ps_cb);
+
+        ID3D11DeviceContext1_Draw(d3d_ctx, 4, 0);
+
+        ID3D11DeviceContext1_PSSetShaderResources(d3d_ctx, 0, 1, &null_srv);
+        ID3D11DeviceContext1_SwapDeviceContextState(d3d_ctx, prev_state, NULL);
+        ID3D11DeviceContext1_Release(d3d_ctx);
+        ID3DDeviceContextState_Release(prev_state);
+
+        if (context->cs)
+            LeaveCriticalSection(context->cs);
+    }
+
+    ret = TRUE;
+
+done:
+    if (saved_target)
+        IUnknown_Release(saved_target);
+    if (saved_clips && saved_clips != stack_clips)
+        free(saved_clips);
+    if (input0)
+        ID2D1Image_Release(input0);
+    if (ps_cb)
+        ID3D11Buffer_Release(ps_cb);
+    if (scratch_bmp)
+        ID2D1Bitmap1_Release(scratch_bmp);
+    if (dxgi_surface)
+        IDXGISurface_Release(dxgi_surface);
+    if (input_srv)
+        ID3D11ShaderResourceView_Release(input_srv);
+    if (scratch_tex)
+        ID3D11Texture2D_Release(scratch_tex);
+    if (ps)
+        ID3D11PixelShader_Release(ps);
+    return ret;
+}
+
 static void d2d_device_context_draw_image_internal(ID2D1DeviceContext6 *iface, ID2D1Image *image,
         const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode,
         D2D1_COMPOSITE_MODE composite_mode, unsigned int depth, float opacity_scale)
@@ -3909,7 +4356,23 @@ static void d2d_device_context_draw_image_internal(ID2D1DeviceContext6 *iface, I
         }
         else
         {
-            FIXME("Unhandled effect %s (%p).\n", debugstr_guid(&clsid), effect);
+            if (!d2d_device_context_draw_custom_effect(context, effect, target_offset, image_rect,
+                    interpolation_mode, composite_mode, depth, opacity_scale))
+            {
+                ID2D1Image *input0 = NULL;
+
+                WARN("Unhandled effect %s (%p); falling back to input 0.\n", debugstr_guid(&clsid), effect);
+                if (ID2D1Effect_GetInputCount(effect) >= 1)
+                {
+                    ID2D1Effect_GetInput(effect, 0, &input0);
+                    if (input0)
+                    {
+                        d2d_device_context_draw_image_internal(iface, input0, target_offset, image_rect,
+                                interpolation_mode, composite_mode, depth + 1, opacity_scale);
+                        ID2D1Image_Release(input0);
+                    }
+                }
+            }
         }
 
         ID2D1Effect_Release(effect);

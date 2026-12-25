@@ -45,6 +45,23 @@ static const FLOAT RECOMMENDED_OUTLINE_AA_THRESHOLD = 100.0f;
 static const FLOAT RECOMMENDED_OUTLINE_A_THRESHOLD = 350.0f;
 static const FLOAT RECOMMENDED_NATURAL_PPEM = 20.0f;
 
+static void split_subpixel_origin(float coord, int *whole, int *sub)
+{
+    int q = (int)floorf(coord * 4.0f + 0.5f);
+    *whole = q >= 0 ? (q >> 2) : -((-q + 3) >> 2);
+    *sub = q - (*whole * 4);
+}
+
+static inline unsigned short glyph_bitmap_cache_mode(DWRITE_RENDERING_MODE1 mode, int subx, int suby)
+{
+    return 0x100 | (mode == DWRITE_RENDERING_MODE1_ALIASED ? 0x10 : 0) | (subx & 3) | ((suby & 3) << 2);
+}
+
+static inline BYTE blend_coverage(BYTE dst, BYTE src)
+{
+    return (BYTE)(dst + src - ((unsigned int)dst * src + 127) / 255);
+}
+
 struct cache_key
 {
     float size;
@@ -158,7 +175,11 @@ static int fontface_get_glyph_advance(struct dwrite_fontface *fontface, float fo
 
 void dwrite_fontface_get_glyph_bbox(IDWriteFontFace *iface, struct dwrite_glyphbitmap *bitmap)
 {
-    struct cache_key key = { .size = bitmap->emsize, .glyph = bitmap->glyph, .mode = DWRITE_MEASURING_MODE_NATURAL };
+    struct cache_key key = {
+        .size = bitmap->emsize,
+        .glyph = bitmap->glyph,
+        .mode = glyph_bitmap_cache_mode(bitmap->mode, bitmap->subx, bitmap->suby)
+    };
     struct dwrite_fontface *fontface = unsafe_impl_from_IDWriteFontFace(iface);
     struct get_glyph_bbox_params params;
     struct cache_entry *entry;
@@ -166,6 +187,9 @@ void dwrite_fontface_get_glyph_bbox(IDWriteFontFace *iface, struct dwrite_glyphb
     params.object = fontface->get_font_object(fontface);
     params.simulations = bitmap->simulations;
     params.glyph = bitmap->glyph;
+    params.mode = bitmap->mode;
+    params.subx = bitmap->subx;
+    params.suby = bitmap->suby;
     params.emsize = bitmap->emsize;
     matrix_2x2_from_dwrite_matrix(&params.m, bitmap->m ? bitmap->m : &identity);
 
@@ -197,7 +221,11 @@ static unsigned int get_glyph_bitmap_pitch(DWRITE_RENDERING_MODE1 rendering_mode
 static HRESULT dwrite_fontface_get_glyph_bitmap(struct dwrite_fontface *fontface, DWRITE_RENDERING_MODE1 rendering_mode,
         unsigned int *is_1bpp, struct dwrite_glyphbitmap *bitmap)
 {
-    struct cache_key key = { .size = bitmap->emsize, .glyph = bitmap->glyph, .mode = DWRITE_MEASURING_MODE_NATURAL };
+    struct cache_key key = {
+        .size = bitmap->emsize,
+        .glyph = bitmap->glyph,
+        .mode = glyph_bitmap_cache_mode(rendering_mode, bitmap->subx, bitmap->suby)
+    };
     struct get_glyph_bitmap_params params;
     const RECT *bbox = &bitmap->bbox;
     unsigned int bitmap_size, _1bpp;
@@ -211,6 +239,8 @@ static HRESULT dwrite_fontface_get_glyph_bitmap(struct dwrite_fontface *fontface
     params.simulations = fontface->simulations;
     params.glyph = bitmap->glyph;
     params.mode = rendering_mode;
+    params.subx = bitmap->subx;
+    params.suby = bitmap->suby;
     params.emsize = bitmap->emsize;
     params.bbox = bitmap->bbox;
     params.pitch = bitmap->pitch;
@@ -5831,15 +5861,32 @@ static void glyphrunanalysis_get_texturebounds(struct dwrite_glyphrunanalysis *a
 
     memset(&glyph_bitmap, 0, sizeof(glyph_bitmap));
     glyph_bitmap.simulations = IDWriteFontFace_GetSimulations(analysis->run.fontFace);
+    glyph_bitmap.mode = analysis->rendering_mode;
     glyph_bitmap.emsize = analysis->run.fontEmSize;
     if (analysis->flags & RUNANALYSIS_USE_TRANSFORM)
         glyph_bitmap.m = &analysis->m;
 
     for (i = 0; i < analysis->run.glyphCount; i++) {
         RECT *bbox = &glyph_bitmap.bbox;
+        int ox, oy, subx, suby;
         UINT32 bitmap_size;
 
+        if (analysis->rendering_mode == DWRITE_RENDERING_MODE1_ALIASED)
+        {
+            ox = (int)floorf(analysis->origins[i].x + 0.5f);
+            oy = (int)floorf(analysis->origins[i].y + 0.5f);
+            subx = 0;
+            suby = 0;
+        }
+        else
+        {
+            split_subpixel_origin(analysis->origins[i].x, &ox, &subx);
+            split_subpixel_origin(analysis->origins[i].y, &oy, &suby);
+        }
+
         glyph_bitmap.glyph = analysis->run.glyphIndices[i];
+        glyph_bitmap.subx = subx;
+        glyph_bitmap.suby = suby;
         dwrite_fontface_get_glyph_bbox(analysis->run.fontFace, &glyph_bitmap);
 
         bitmap_size = get_glyph_bitmap_pitch(analysis->rendering_mode, bbox->right - bbox->left) *
@@ -5847,7 +5894,7 @@ static void glyphrunanalysis_get_texturebounds(struct dwrite_glyphrunanalysis *a
         if (bitmap_size > analysis->max_glyph_bitmap_size)
             analysis->max_glyph_bitmap_size = bitmap_size;
 
-        OffsetRect(bbox, analysis->origins[i].x, analysis->origins[i].y);
+        OffsetRect(bbox, ox, oy);
         UnionRect(&analysis->bounds, &analysis->bounds, bbox);
     }
 
@@ -5910,6 +5957,7 @@ static HRESULT glyphrunanalysis_render(struct dwrite_glyphrunanalysis *analysis)
 
     memset(&glyph_bitmap, 0, sizeof(glyph_bitmap));
     glyph_bitmap.simulations = fontface->simulations;
+    glyph_bitmap.mode = analysis->rendering_mode;
     glyph_bitmap.emsize = analysis->run.fontEmSize;
     if (analysis->flags & RUNANALYSIS_USE_TRANSFORM)
         glyph_bitmap.m = &analysis->m;
@@ -5922,9 +5970,25 @@ static HRESULT glyphrunanalysis_render(struct dwrite_glyphrunanalysis *analysis)
     {
         BYTE *src = glyph_bitmap.buf, *dst;
         int x, y, width, height;
+        int ox, oy, subx, suby;
         unsigned int is_1bpp;
 
+        if (analysis->rendering_mode == DWRITE_RENDERING_MODE1_ALIASED)
+        {
+            ox = (int)floorf(analysis->origins[i].x + 0.5f);
+            oy = (int)floorf(analysis->origins[i].y + 0.5f);
+            subx = 0;
+            suby = 0;
+        }
+        else
+        {
+            split_subpixel_origin(analysis->origins[i].x, &ox, &subx);
+            split_subpixel_origin(analysis->origins[i].y, &oy, &suby);
+        }
+
         glyph_bitmap.glyph = analysis->run.glyphIndices[i];
+        glyph_bitmap.subx = subx;
+        glyph_bitmap.suby = suby;
         dwrite_fontface_get_glyph_bbox(analysis->run.fontFace, &glyph_bitmap);
 
         if (IsRectEmpty(bbox))
@@ -5942,7 +6006,7 @@ static HRESULT glyphrunanalysis_render(struct dwrite_glyphrunanalysis *analysis)
             continue;
         }
 
-        OffsetRect(bbox, analysis->origins[i].x, analysis->origins[i].y);
+        OffsetRect(bbox, ox, oy);
 
         /* blit to analysis bitmap */
         dst = get_pixel_ptr(analysis->bitmap, analysis->texture_type, bbox, &analysis->bounds);
@@ -5972,7 +6036,10 @@ static HRESULT glyphrunanalysis_render(struct dwrite_glyphrunanalysis *analysis)
             if (analysis->texture_type == DWRITE_TEXTURE_CLEARTYPE_3x1) {
                 for (y = 0; y < height; y++) {
                     for (x = 0; x < width; x++)
-                        dst[3*x] = dst[3*x+1] = dst[3*x+2] = src[x] | dst[3*x];
+                    {
+                        BYTE a = blend_coverage(dst[3*x], src[x]);
+                        dst[3*x] = dst[3*x+1] = dst[3*x+2] = a;
+                    }
                     src += glyph_bitmap.pitch;
                     dst += (analysis->bounds.right - analysis->bounds.left) * 3;
                 }
@@ -5980,7 +6047,7 @@ static HRESULT glyphrunanalysis_render(struct dwrite_glyphrunanalysis *analysis)
             else {
                 for (y = 0; y < height; y++) {
                     for (x = 0; x < width; x++)
-                        dst[x] |= src[x];
+                        dst[x] = blend_coverage(dst[x], src[x]);
                     src += glyph_bitmap.pitch;
                     dst += analysis->bounds.right - analysis->bounds.left;
                 }

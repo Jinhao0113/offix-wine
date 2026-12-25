@@ -584,6 +584,9 @@ extern HRESULT bidi_computelevels(struct bidi_char *chars, unsigned int count, U
 struct dwrite_glyphbitmap
 {
     DWORD simulations;
+    DWRITE_RENDERING_MODE1 mode;
+    int subx;
+    int suby;
     float emsize;
     UINT16 glyph;
     INT pitch;
