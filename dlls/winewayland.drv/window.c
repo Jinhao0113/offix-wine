@@ -133,13 +133,25 @@ void wayland_win_data_release(struct wayland_win_data *data)
     pthread_mutex_unlock(&win_data_mutex);
 }
 
+static struct wayland_win_data *wayland_win_data_get_unlocked(HWND hwnd);
+
 static void wayland_win_data_get_config(struct wayland_win_data *data,
                                         struct wayland_window_config *conf)
 {
     enum wayland_surface_config_state window_state = 0;
     DWORD style;
+    HWND parent, desktop;
 
     conf->rect = data->rects.visible;
+    desktop = NtUserGetDesktopWindow();
+    parent = NtUserGetAncestor(data->hwnd, GA_PARENT);
+    while (parent && parent != desktop)
+    {
+        struct wayland_win_data *pdata = wayland_win_data_get_unlocked(parent);
+        if (pdata)
+            OffsetRect(&conf->rect, pdata->rects.client.left, pdata->rects.client.top);
+        parent = NtUserGetAncestor(parent, GA_PARENT);
+    }
     style = NtUserGetWindowLongW(data->hwnd, GWL_STYLE);
 
     TRACE("window=%s style=%#x\n", wine_dbgstr_rect(&conf->rect), style);
@@ -312,6 +324,7 @@ static void wayland_win_data_update_wayland_state(struct wayland_win_data *data)
         if (surface->content_width && surface->content_height &&
             wayland_surface_reconfigure(surface))
         {
+            wayland_surface_clamp_viewport_to_content(surface);
             wl_surface_commit(surface->wl_surface);
         }
         break;

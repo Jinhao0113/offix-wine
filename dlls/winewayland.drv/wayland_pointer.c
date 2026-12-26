@@ -725,9 +725,29 @@ static enum wp_cursor_shape_device_v1_shape cursor_shape_from_info(ICONINFOEXW *
     return shape;
 }
 
-static BOOL wayland_pointer_set_cursor_shape(HCURSOR hcursor)
+static BOOL wayland_pointer_set_cursor_shape_value(enum wp_cursor_shape_device_v1_shape shape)
 {
     struct wayland_pointer *pointer = &process_wayland.pointer;
+
+    if (!process_wayland.wp_cursor_shape_manager_v1 || !pointer->wl_pointer || !shape)
+        return FALSE;
+
+    if (!pointer->wp_cursor_shape_device_v1)
+    {
+        pointer->wp_cursor_shape_device_v1 =
+            wp_cursor_shape_manager_v1_get_pointer(
+                process_wayland.wp_cursor_shape_manager_v1, pointer->wl_pointer);
+        if (!pointer->wp_cursor_shape_device_v1) return FALSE;
+    }
+
+    wp_cursor_shape_device_v1_set_shape(pointer->wp_cursor_shape_device_v1,
+                                        pointer->enter_serial, shape);
+
+    return TRUE;
+}
+
+static BOOL wayland_pointer_set_cursor_shape(HCURSOR hcursor)
+{
     ICONINFOEXW info = {0};
     enum wp_cursor_shape_device_v1_shape shape = 0;
     uint32_t proto_version;
@@ -742,20 +762,7 @@ static BOOL wayland_pointer_set_cursor_shape(HCURSOR hcursor)
     if (info.hbmColor) NtGdiDeleteObjectApp(info.hbmColor);
     if (info.hbmMask) NtGdiDeleteObjectApp(info.hbmMask);
 
-    if (!shape) return FALSE;
-
-    if (!pointer->wp_cursor_shape_device_v1)
-    {
-        pointer->wp_cursor_shape_device_v1 =
-            wp_cursor_shape_manager_v1_get_pointer(
-                process_wayland.wp_cursor_shape_manager_v1, pointer->wl_pointer);
-        if (!pointer->wp_cursor_shape_device_v1) return FALSE;
-    }
-
-    wp_cursor_shape_device_v1_set_shape(pointer->wp_cursor_shape_device_v1,
-                                        pointer->enter_serial, shape);
-
-    return TRUE;
+    return wayland_pointer_set_cursor_shape_value(shape);
 }
 
 static void wayland_pointer_clear_cursor_shape(void)
@@ -776,6 +783,7 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
     struct wayland_win_data *data;
     double scale;
     BOOL reapply_clip = FALSE;
+    BOOL use_default_shape = FALSE;
 
     if ((data = wayland_win_data_get(hwnd)))
     {
@@ -785,9 +793,20 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
             return;
         }
         scale = surface->window.scale;
-        if (use_hcursor) surface->hcursor = hcursor;
-        else hcursor = surface->hcursor;
-        use_hcursor = TRUE;
+        if (use_hcursor)
+        {
+            surface->hcursor = hcursor;
+            surface->hcursor_set = TRUE;
+        }
+        else if (surface->hcursor_set)
+        {
+            hcursor = surface->hcursor;
+            use_hcursor = TRUE;
+        }
+        else
+        {
+            use_default_shape = TRUE;
+        }
         wayland_win_data_release(data);
     }
     else
@@ -798,10 +817,17 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
     pthread_mutex_lock(&pointer->mutex);
     if (pointer->focused_hwnd == hwnd)
     {
-        if ((!use_hcursor && pointer->wp_cursor_shape_device_v1) ||
+        if ((use_default_shape &&
+             wayland_pointer_set_cursor_shape_value(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT)) ||
+            (!use_hcursor && !use_default_shape && pointer->wp_cursor_shape_device_v1) ||
             (use_hcursor && hcursor && wayland_pointer_set_cursor_shape(hcursor)))
         {
             wayland_pointer_clear_cursor_surface();
+        }
+        else if (use_default_shape && !pointer->cursor.shm_buffer)
+        {
+            /* The surface has never received SetCursor yet and cursor-shape-v1 is
+             * unavailable; avoid hiding the cursor with wl_pointer_set_cursor(..., NULL). */
         }
         else
         {

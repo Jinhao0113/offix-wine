@@ -1263,6 +1263,7 @@ static struct region *clip_children( struct window *parent, struct window *last,
     {
         if (ptr == last) break;
         if (!is_visible( ptr ) || is_transparent( ptr )) continue;
+        if (is_layered( ptr ) && ((ptr->paint_flags & PAINT_HAS_SURFACE) || !ptr->is_layered)) continue;
         set_region_rect( tmp, &ptr->visible_rect );
         if (ptr->win_region && !intersect_window_region( tmp, ptr ))
         {

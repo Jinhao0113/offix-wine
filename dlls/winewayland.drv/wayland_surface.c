@@ -671,6 +671,33 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
     wl_display_flush(process_wayland.wl_display);
 }
 
+static void wayland_surface_reconfigure_size(struct wayland_surface *surface,
+                                             int width, int height);
+
+/**********************************************************************
+ *          wayland_surface_clamp_viewport_to_content
+ *
+ * Prevents wp_viewporter from stretching a smaller attached SHM buffer
+ * across a larger window destination rectangle.
+ */
+void wayland_surface_clamp_viewport_to_content(struct wayland_surface *surface)
+{
+    int win_width, win_height;
+
+    if (!surface->content_width || !surface->content_height) return;
+
+    win_width = surface->window.rect.right - surface->window.rect.left;
+    win_height = surface->window.rect.bottom - surface->window.rect.top;
+    if (surface->content_width < win_width || surface->content_height < win_height)
+    {
+        RECT clamped = {0, 0, min(win_width, surface->content_width),
+                        min(win_height, surface->content_height)};
+        clamped = map_rect_to_surface(surface, clamped);
+        wayland_surface_reconfigure_size(surface, max(1, clamped.right - clamped.left),
+                                         max(1, clamped.bottom - clamped.top));
+    }
+}
+
 /**********************************************************************
  *          wayland_surface_attach_shm
  *
@@ -684,6 +711,7 @@ void wayland_surface_attach_shm(struct wayland_surface *surface,
                                 HRGN surface_damage_region)
 {
     RGNDATA *surface_damage;
+    int orig_win_width, orig_win_height;
     int win_width, win_height;
 
     TRACE("surface=%p shm_buffer=%p (%dx%d)\n",
@@ -713,15 +741,15 @@ void wayland_surface_attach_shm(struct wayland_surface *surface,
         free(surface_damage);
     }
 
-    win_width = surface->window.rect.right - surface->window.rect.left;
-    win_height = surface->window.rect.bottom - surface->window.rect.top;
+    orig_win_width = surface->window.rect.right - surface->window.rect.left;
+    orig_win_height = surface->window.rect.bottom - surface->window.rect.top;
 
     /* It is an error to specify a wp_viewporter source rectangle that
      * is partially or completely outside of the wl_buffe.
      * 0 is also an invalid width / height value so use 1x1 instead.
      */
-    win_width = max(1, min(win_width, shm_buffer->width));
-    win_height = max(1, min(win_height, shm_buffer->height));
+    win_width = max(1, min(orig_win_width, shm_buffer->width));
+    win_height = max(1, min(orig_win_height, shm_buffer->height));
 
     wp_viewport_set_source(surface->wp_viewport, 0, 0,
                            wl_fixed_from_int(win_width),
@@ -729,6 +757,14 @@ void wayland_surface_attach_shm(struct wayland_surface *surface,
 
     surface->content_width = win_width;
     surface->content_height = win_height;
+
+    if (win_width < orig_win_width || win_height < orig_win_height)
+    {
+        RECT clamped = {0, 0, win_width, win_height};
+        clamped = map_rect_to_surface(surface, clamped);
+        wayland_surface_reconfigure_size(surface, max(1, clamped.right - clamped.left),
+                                         max(1, clamped.bottom - clamped.top));
+    }
 }
 
 /**********************************************************************
@@ -887,6 +923,14 @@ static void restack_child_client_surfaces(HWND parent, HWND toplevel,
         struct wayland_win_data *cdata = wayland_win_data_get(child);
         if (cdata)
         {
+            if (cdata->wayland_surface &&
+                cdata->wayland_surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE &&
+                cdata->wayland_surface->wl_subsurface &&
+                cdata->wayland_surface->owner_hwnd == toplevel)
+            {
+                wl_subsurface_place_above(cdata->wayland_surface->wl_subsurface, *prev_surface);
+                *prev_surface = cdata->wayland_surface->wl_surface;
+            }
             if (cdata->client_surface &&
                 cdata->client_surface->wl_subsurface &&
                 cdata->client_surface->toplevel == toplevel)
