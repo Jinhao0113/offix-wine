@@ -184,8 +184,8 @@ static LRESULT CALLBACK PageSubclassProc(HWND hDlg, UINT uMsg, WPARAM wParam, LP
             }
             else
             {
-                /* Authentic Windows 10 GroupBox: sharp 1px #D9D9D9 wireframe with inline title breaking top wire */
-                HPEN pen = CreatePen(PS_SOLID, 1, RGB(217, 217, 217));
+                /* Authentic Windows 10 GroupBox: sharp 1px wireframe with inline title breaking top wire */
+                HPEN pen = CreatePen(PS_SOLID, 1, MUI_BORDER_SUBTLE);
                 HPEN old_pen = SelectObject(hdc, pen);
                 old_font = SelectObject(hdc, shell->font_body);
                 for (i = 0; i < pctx->group_count; i++)
@@ -250,6 +250,18 @@ static LRESULT CALLBACK PageSubclassProc(HWND hDlg, UINT uMsg, WPARAM wParam, LP
             BOOL on_card = !shell->gnome_mode || ctrl_inside_gnome_box(hDlg, ctrl, pctx);
             SetBkColor(hdc, on_card ? MUI_SURFACE_CARD : MUI_SURFACE_APP);
             return (LRESULT)(on_card ? shell->br_card : shell->br_app);
+        }
+        break;
+
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+        if (shell)
+        {
+            HDC hdc = (HDC)wParam;
+            HWND ctrl = (HWND)lParam;
+            SetTextColor(hdc, IsWindowEnabled(ctrl) ? MUI_TEXT_PRIMARY : MUI_TEXT_DISABLED);
+            SetBkColor(hdc, MUI_SURFACE_CARD);
+            return (LRESULT)shell->br_card;
         }
         break;
 
@@ -391,7 +403,7 @@ static void shell_refresh_gdi_resources(struct settings_shell *shell)
     shell->br_app     = CreateSolidBrush(MUI_SURFACE_APP);
     shell->br_sidebar = CreateSolidBrush(MUI_SURFACE_SIDEBAR);
     shell->br_card    = CreateSolidBrush(MUI_SURFACE_CARD);
-    shell->br_footer  = CreateSolidBrush(shell->gnome_mode ? RGB(242, 242, 242) : MUI_SURFACE_APP);
+    shell->br_footer  = CreateSolidBrush(shell->gnome_mode ? MUI_SURFACE_SIDEBAR : MUI_SURFACE_APP);
 }
 
 static void shell_compute_layout(struct settings_shell *shell)
@@ -531,8 +543,16 @@ static void shell_apply_live_restyle(struct settings_shell *shell)
                          shell->page_w, shell->page_h, SWP_NOZORDER | SWP_NOACTIVATE);
             for (child = GetWindow(shell->pages[i], GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
             {
+                WCHAR cls[32] = {0};
                 if (GetDlgCtrlID(child) != IDC_ABT_TITLE_TEXT && GetDlgCtrlID(child) != IDC_RES_FONT_PREVIEW)
                     SendMessageW(child, WM_SETFONT, (WPARAM)shell->font_body, FALSE);
+                SendMessageW(child, WM_THEMECHANGED, 0, 0);
+                GetClassNameW(child, cls, ARRAY_SIZE(cls));
+                if (!wcsicmp(cls, L"SysListView32"))
+                {
+                    HWND hdr = (HWND)SendMessageW(child, LVM_GETHEADER, 0, 0);
+                    if (hdr) SendMessageW(hdr, WM_THEMECHANGED, 0, 0);
+                }
             }
             RedrawWindow(shell->pages[i], NULL, NULL, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
@@ -666,7 +686,7 @@ static void shell_paint(struct settings_shell *shell, HDC target_dc)
         FillRect(hdc, &main_rc, shell->br_app);
         FillRect(hdc, &foot_rc, shell->br_footer);
 
-        pen = CreatePen(PS_SOLID, 1, RGB(214, 214, 214));
+        pen = CreatePen(PS_SOLID, 1, MUI_BORDER_SUBTLE);
         old_pen = SelectObject(hdc, pen);
         MoveToEx(hdc, shell->sidebar_w - 1, 0, NULL);
         LineTo(hdc, shell->sidebar_w - 1, h);
@@ -684,7 +704,7 @@ static void shell_paint(struct settings_shell *shell, HDC target_dc)
 
             if (active || hover)
             {
-                COLORREF bg = active ? RGB(220, 220, 220) : RGB(231, 231, 231);
+                COLORREF bg = active ? MUI_SURFACE_PRESSED : MUI_SURFACE_HOVER;
                 mui_draw_round_rect(hdc, &item_rc, (float)mui_scale(5, dpi),
                                     bg, bg, 1.0f, 0, 0.0f, 0.0f);
             }
@@ -718,10 +738,10 @@ static void shell_paint(struct settings_shell *shell, HDC target_dc)
         /* Authentic Windows 10 Single-Row Top-Tab PropertySheet Shell */
         FillRect(hdc, &client, shell->br_app);
 
-        /* White tab pane with 1px #D9D9D9 border */
+        /* Tab pane with 1px subtle border */
         mui_draw_round_rect(hdc, &shell->pane_rect, 0.0f,
-                            RGB(255, 255, 255), RGB(255, 255, 255), 1.0f,
-                            RGB(217, 217, 217), 1.0f, 1.0f);
+                            MUI_SURFACE_CARD, MUI_SURFACE_CARD, 1.0f,
+                            MUI_BORDER_SUBTLE, 1.0f, 1.0f);
 
         old_font = SelectObject(hdc, shell->font_nav);
 
@@ -734,11 +754,11 @@ static void shell_paint(struct settings_shell *shell, HDC target_dc)
             if (i == shell->active_idx) continue;
             tr = shell->nav_rects[i];
             hover = (i == shell->hover_idx);
-            tbr = CreateSolidBrush(hover ? RGB(229, 241, 251) : RGB(240, 240, 240));
+            tbr = CreateSolidBrush(hover ? MUI_SURFACE_HOVER : MUI_SURFACE_APP);
             FillRect(hdc, &tr, tbr);
             DeleteObject(tbr);
 
-            pen = CreatePen(PS_SOLID, 1, hover ? RGB(0, 120, 215) : RGB(217, 217, 217));
+            pen = CreatePen(PS_SOLID, 1, hover ? MUI_ACCENT : MUI_BORDER_SUBTLE);
             old_pen = SelectObject(hdc, pen);
             MoveToEx(hdc, tr.left, tr.bottom - 1, NULL);
             LineTo(hdc, tr.left, tr.top);
@@ -747,13 +767,13 @@ static void shell_paint(struct settings_shell *shell, HDC target_dc)
             SelectObject(hdc, old_pen);
             DeleteObject(pen);
 
-            SetTextColor(hdc, RGB(0, 0, 0));
+            SetTextColor(hdc, MUI_TEXT_PRIMARY);
             if (shell->titles[i])
                 DrawTextW(hdc, shell->titles[i], -1, &tr,
                           DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         }
 
-        /* Draw active tab raised 2px and seamlessly open into the white pane */
+        /* Draw active tab raised 2px and seamlessly open into the pane */
         if (shell->active_idx >= 0 && shell->active_idx < NUM_SETTINGS_PAGES)
         {
             RECT tr = shell->nav_rects[shell->active_idx];
@@ -763,7 +783,7 @@ static void shell_paint(struct settings_shell *shell, HDC target_dc)
             if (shell->active_idx < NUM_SETTINGS_PAGES - 1) tr.right += 1;
 
             FillRect(hdc, &tr, shell->br_card);
-            pen = CreatePen(PS_SOLID, 1, RGB(217, 217, 217));
+            pen = CreatePen(PS_SOLID, 1, MUI_BORDER_SUBTLE);
             old_pen = SelectObject(hdc, pen);
             MoveToEx(hdc, tr.left, tr.bottom - 1, NULL);
             LineTo(hdc, tr.left, tr.top);
@@ -773,7 +793,7 @@ static void shell_paint(struct settings_shell *shell, HDC target_dc)
             DeleteObject(pen);
 
             tr.bottom -= 1;
-            SetTextColor(hdc, RGB(0, 0, 0));
+            SetTextColor(hdc, MUI_TEXT_PRIMARY);
             if (shell->titles[shell->active_idx])
                 DrawTextW(hdc, shell->titles[shell->active_idx], -1, &tr,
                           DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
@@ -816,7 +836,7 @@ static LRESULT CALLBACK ModernShellWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
     case WM_CTLCOLORBTN:
         if (shell)
         {
-            SetBkColor((HDC)wParam, shell->gnome_mode ? RGB(242, 242, 242) : MUI_SURFACE_APP);
+            SetBkColor((HDC)wParam, shell->gnome_mode ? MUI_SURFACE_SIDEBAR : MUI_SURFACE_APP);
             return (LRESULT)shell->br_footer;
         }
         break;

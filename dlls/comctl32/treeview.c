@@ -54,6 +54,7 @@
 #include "winnls.h"
 #include "commctrl.h"
 #include "comctl32.h"
+#include "wine/modern_ui.h"
 #include "wine/debug.h"
 #include "wine/exception.h"
 
@@ -190,9 +191,19 @@ typedef struct _TREEITEM    /* HTREEITEM is a _TREEINFO *. */
 #define OVERLAYIMAGEINDEX(x) (((x) >> 8) & 0x0f)
 #define ISVISIBLE(x)         ((x)->visibleOrder >= 0)
 
+static inline COLORREF treeview_default_bk(const TREEVIEW_INFO *infoPtr)
+{
+    return mui_tokens_for(mui_is_gnome_style(), mui_is_window_dark(infoPtr->hwnd))->surface_card;
+}
+
+static inline COLORREF treeview_default_text(const TREEVIEW_INFO *infoPtr)
+{
+    return mui_tokens_for(mui_is_gnome_style(), mui_is_window_dark(infoPtr->hwnd))->text_primary;
+}
+
 #define GETLINECOLOR(x) ((x) == CLR_DEFAULT ? comctl32_color.clrGrayText   : (x))
-#define GETBKCOLOR(x)   ((x) == CLR_NONE    ? comctl32_color.clrWindow     : (x))
-#define GETTXTCOLOR(x)  ((x) == CLR_NONE    ? comctl32_color.clrWindowText : (x))
+#define GETBKCOLOR(x)   ((x) == CLR_NONE    ? treeview_default_bk(infoPtr) : (x))
+#define GETTXTCOLOR(x)  ((x) == CLR_NONE    ? treeview_default_text(infoPtr) : (x))
 #define GETINSCOLOR(x)  ((x) == CLR_DEFAULT ? comctl32_color.clrBtnText    : (x))
 
 typedef VOID (*TREEVIEW_ItemEnumFunc)(TREEVIEW_INFO *, TREEVIEW_ITEM *,LPVOID);
@@ -2605,7 +2616,8 @@ TREEVIEW_DrawItem(const TREEVIEW_INFO *infoPtr, HDC hdc, TREEVIEW_ITEM *item)
 	}
 	else
 	{
-	    nmcdhdr.clrTextBk = comctl32_color.clrBtnFace;
+	    const struct mui_theme_tokens *tok = mui_tokens_for(mui_is_gnome_style(), mui_is_window_dark(infoPtr->hwnd));
+	    nmcdhdr.clrTextBk = mui_is_window_dark(infoPtr->hwnd) ? tok->surface_hover : comctl32_color.clrBtnFace;
 	    nmcdhdr.clrText   = GETTXTCOLOR(infoPtr->clrText);
 	}
     }
@@ -2971,7 +2983,7 @@ static void TREEVIEW_FillThemeBackground(TREEVIEW_INFO *infoPtr, HDC hdc, const 
     if (infoPtr->dwStyle & TVS_HASBUTTONS && (theme = GetWindowTheme(infoPtr->hwnd)))
     {
         if (IsThemeBackgroundPartiallyTransparent(theme, TVP_GLYPH, 0))
-            FillRect(hdc, rect, (HBRUSH)(COLOR_WINDOW + 1));
+            TREEVIEW_FillBkgnd(infoPtr, hdc, rect);
     }
 }
 #endif

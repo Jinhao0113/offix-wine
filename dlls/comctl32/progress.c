@@ -164,8 +164,9 @@ static LRESULT PROGRESS_Draw( PROGRESS_INFO *infoPtr, HDC target_dc )
     }
     else
     {
-        track_col = MUI_SURFACE_TRACK;
-        track_brd = mui_is_gnome_style() ? track_col : RGB(188, 188, 188);
+        const struct mui_theme_tokens *tok = mui_tokens_for( mui_is_gnome_style(), mui_is_window_dark( infoPtr->Self ) );
+        track_col = tok->surface_track;
+        track_brd = mui_is_gnome_style() ? track_col : tok->border_default;
     }
 
     if (infoPtr->ColorBar != CLR_DEFAULT)

@@ -64,38 +64,72 @@ HRESULT WINAPI GetThemeColor(HTHEME hTheme, int iPartId, int iStateId,
     if(!hTheme)
         return E_HANDLE;
 
-    if (MSSTYLES_IsModernBuiltinTheme(tc) && iPropId == TMT_TEXTCOLOR && pColor)
+    if (MSSTYLES_IsModernBuiltinTheme(tc) && pColor)
     {
         BOOL gnome = mui_is_gnome_style();
-        if (!wcsicmp(tc->szClassName, L"Button") && iPartId == BP_PUSHBUTTON)
+        BOOL dark = tc->is_dark || mui_is_dark_mode();
+        const struct mui_theme_tokens *tok = mui_tokens_for(gnome, dark);
+
+        if (iPropId == TMT_TEXTCOLOR)
         {
-            if (iStateId == PBS_DISABLED)
-                *pColor = MUI_TEXT_DISABLED;
-            else if (gnome && (iStateId == PBS_DEFAULTED || iStateId == PBS_DEFAULTED_ANIMATING))
-                *pColor = RGB(255, 255, 255);
-            else
-                *pColor = MUI_TEXT_PRIMARY;
-            return S_OK;
+            if (!wcsicmp(tc->szClassName, L"Button") && iPartId == BP_PUSHBUTTON)
+            {
+                if (iStateId == PBS_DISABLED)
+                    *pColor = tok->text_disabled;
+                else if (gnome && (iStateId == PBS_DEFAULTED || iStateId == PBS_DEFAULTED_ANIMATING))
+                    *pColor = RGB(255, 255, 255);
+                else
+                    *pColor = tok->text_primary;
+                return S_OK;
+            }
+            if (!wcsicmp(tc->szClassName, L"Button") && iPartId == BP_GROUPBOX)
+            {
+                *pColor = (iStateId == GBS_DISABLED) ? tok->text_disabled : tok->text_primary;
+                return S_OK;
+            }
+            if (!wcsicmp(tc->szClassName, L"Button") && iPartId == BP_COMMANDLINK)
+            {
+                *pColor = (iStateId == CMDLS_DISABLED) ? tok->text_disabled : tok->text_primary;
+                return S_OK;
+            }
+            if (!wcsicmp(tc->szClassName, L"Tab"))
+            {
+                if (iStateId == TIS_DISABLED)
+                    *pColor = tok->text_disabled;
+                else if (iStateId == TIS_SELECTED)
+                    *pColor = gnome ? tok->accent : tok->text_primary;
+                else
+                    *pColor = tok->text_secondary;
+                return S_OK;
+            }
+            if (!wcsicmp(tc->szClassName, L"Header") ||
+                !wcsicmp(tc->szClassName, L"Status") ||
+                !wcsicmp(tc->szClassName, L"Listview") ||
+                !wcsicmp(tc->szClassName, L"Treeview") ||
+                !wcsicmp(tc->szClassName, L"Edit") ||
+                !wcsicmp(tc->szClassName, L"Combobox") ||
+                !wcsicmp(tc->szClassName, L"Tooltip"))
+            {
+                *pColor = tok->text_primary;
+                return S_OK;
+            }
         }
-        if (!wcsicmp(tc->szClassName, L"Button") && iPartId == BP_GROUPBOX)
+        else if (iPropId == TMT_FILLCOLOR)
         {
-            *pColor = (iStateId == GBS_DISABLED) ? MUI_TEXT_DISABLED : MUI_TEXT_PRIMARY;
-            return S_OK;
-        }
-        if (!wcsicmp(tc->szClassName, L"Button") && iPartId == BP_COMMANDLINK)
-        {
-            *pColor = (iStateId == CMDLS_DISABLED) ? MUI_TEXT_DISABLED : MUI_TEXT_PRIMARY;
-            return S_OK;
-        }
-        if (!wcsicmp(tc->szClassName, L"Tab"))
-        {
-            if (iStateId == TIS_DISABLED)
-                *pColor = MUI_TEXT_DISABLED;
-            else if (iStateId == TIS_SELECTED)
-                *pColor = gnome ? MUI_ACCENT : MUI_TEXT_PRIMARY;
-            else
-                *pColor = MUI_TEXT_SECONDARY;
-            return S_OK;
+            if (!wcsicmp(tc->szClassName, L"Listview") ||
+                !wcsicmp(tc->szClassName, L"Treeview") ||
+                !wcsicmp(tc->szClassName, L"Edit") ||
+                !wcsicmp(tc->szClassName, L"Tooltip"))
+            {
+                *pColor = tok->surface_card;
+                return S_OK;
+            }
+            if (!wcsicmp(tc->szClassName, L"Header") ||
+                !wcsicmp(tc->szClassName, L"Status"))
+            {
+                *pColor = tok->surface_subtle;
+                return S_OK;
+            }
         }
     }
 

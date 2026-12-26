@@ -456,6 +456,7 @@ static PTHEME_CLASS MSSTYLES_AddClass(PTHEME_FILE tf, LPCWSTR pszAppName, LPCWST
     cur->next = tf->classes;
     cur->partstate = NULL;
     cur->overrides = NULL;
+    cur->is_dark = 0;
     tf->classes = cur;
     return cur;
 }
@@ -1049,12 +1050,14 @@ static void parse_app_class_name(LPCWSTR name, LPWSTR app_name, LPWSTR class_nam
  *     pszClassList        List of requested classes, semicolon delimited
  *     dpi                 DPI for theme parts
  */
-PTHEME_CLASS MSSTYLES_OpenThemeClass(LPCWSTR pszAppName, LPCWSTR pszClassList, UINT dpi)
+PTHEME_CLASS MSSTYLES_OpenThemeClass(LPCWSTR pszAppName, LPCWSTR pszClassList, UINT dpi, BOOL dark)
 {
     PTHEME_CLASS cls = NULL;
     WCHAR buf[MAX_THEME_APP_NAME + MAX_THEME_CLASS_NAME];
     WCHAR szAppName[MAX_THEME_APP_NAME];
     WCHAR szClassName[MAX_THEME_CLASS_NAME];
+    WCHAR altAppName[MAX_THEME_APP_NAME];
+    LPCWSTR useAppName = pszAppName;
     LPCWSTR start;
     LPCWSTR end;
     DWORD len;
@@ -1064,7 +1067,14 @@ PTHEME_CLASS MSSTYLES_OpenThemeClass(LPCWSTR pszAppName, LPCWSTR pszClassList, U
         return NULL;
     }
     if(!tfActiveTheme->classes) {
-	return NULL;
+        return NULL;
+    }
+
+    if (useAppName && !wcsnicmp(useAppName, L"DarkMode_", 9))
+    {
+        dark = TRUE;
+        lstrcpynW(altAppName, useAppName + 9, ARRAY_SIZE(altAppName));
+        useAppName = altAppName[0] ? altAppName : NULL;
     }
 
     start = pszClassList;
@@ -1079,7 +1089,15 @@ PTHEME_CLASS MSSTYLES_OpenThemeClass(LPCWSTR pszAppName, LPCWSTR pszClassList, U
         if (szAppName[0] && pszAppName)
             return NULL;
 
-        cls = MSSTYLES_FindClass(tfActiveTheme, szAppName[0] ? szAppName : pszAppName, szClassName);
+        if (szAppName[0] && !wcsnicmp(szAppName, L"DarkMode_", 9))
+        {
+            WCHAR stripped[MAX_THEME_APP_NAME];
+            dark = TRUE;
+            lstrcpynW(stripped, szAppName + 9, ARRAY_SIZE(stripped));
+            lstrcpynW(szAppName, stripped, ARRAY_SIZE(szAppName));
+        }
+
+        cls = MSSTYLES_FindClass(tfActiveTheme, szAppName[0] ? szAppName : useAppName, szClassName);
         /* Fall back to default class if the specified subclass is not found */
         if (!cls) cls = MSSTYLES_FindClass(tfActiveTheme, NULL, szClassName);
 
@@ -1092,13 +1110,35 @@ PTHEME_CLASS MSSTYLES_OpenThemeClass(LPCWSTR pszAppName, LPCWSTR pszClassList, U
         if (szAppName[0] && pszAppName)
             return NULL;
 
-        cls = MSSTYLES_FindClass(tfActiveTheme, szAppName[0] ? szAppName : pszAppName, szClassName);
+        if (szAppName[0] && !wcsnicmp(szAppName, L"DarkMode_", 9))
+        {
+            WCHAR stripped[MAX_THEME_APP_NAME];
+            dark = TRUE;
+            lstrcpynW(stripped, szAppName + 9, ARRAY_SIZE(stripped));
+            lstrcpynW(szAppName, stripped, ARRAY_SIZE(szAppName));
+        }
+
+        cls = MSSTYLES_FindClass(tfActiveTheme, szAppName[0] ? szAppName : useAppName, szClassName);
         /* Fall back to default class if the specified subclass is not found */
         if (!cls) cls = MSSTYLES_FindClass(tfActiveTheme, NULL, szClassName);
     }
     if(cls) {
-        TRACE("Opened app %s, class %s from list %s\n", debugstr_w(cls->szAppName), debugstr_w(cls->szClassName), debugstr_w(pszClassList));
-	cls->tf = tfActiveTheme;
+        cls->tf = tfActiveTheme;
+        if (dark && MSSTYLES_IsModernBuiltinTheme(cls))
+        {
+            PTHEME_CLASS dark_cls = MSSTYLES_FindClass(tfActiveTheme, L"__DarkMode", cls->szClassName);
+            if (!dark_cls)
+            {
+                dark_cls = MSSTYLES_AddClass(tfActiveTheme, L"__DarkMode", cls->szClassName);
+                dark_cls->tf = tfActiveTheme;
+                dark_cls->partstate = NULL;
+                dark_cls->overrides = cls;
+                dark_cls->is_dark = 1;
+            }
+            cls = dark_cls;
+        }
+        TRACE("Opened app %s, class %s from list %s (dark=%d)\n", debugstr_w(cls->szAppName), debugstr_w(cls->szClassName), debugstr_w(pszClassList), cls->is_dark);
+        cls->tf = tfActiveTheme;
         InterlockedIncrement(&cls->tf->refcount);
         InterlockedIncrement(&cls->refcount);
         cls->dpi = dpi;

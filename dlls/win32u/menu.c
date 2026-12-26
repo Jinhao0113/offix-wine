@@ -2414,6 +2414,7 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
     UINT arrow_width = 0, arrow_height = 0;
     HRGN old_clip = NULL, clip;
     BOOL flat_menu = FALSE;
+    BOOL dark = is_window_dark_mode( owner ? owner : hwnd );
     RECT rect, bmprc;
     int bkgnd;
 
@@ -2444,7 +2445,23 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
     bkgnd = (menu_bar && flat_menu) ? COLOR_MENUBAR : COLOR_MENU;
 
     /* Setup colors */
-    if (item->fState & MF_HILITE)
+    if (dark && !(item->fType & MF_OWNERDRAW))
+    {
+        COLORREF bg_col = menu_bar ? RGB(32, 32, 32) : RGB(38, 38, 38);
+        if (item->fState & MF_HILITE)
+        {
+            NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor,
+                                   (item->fState & MF_GRAYED) ? RGB(128, 128, 128) : RGB(255, 255, 255), NULL );
+            NtGdiGetAndSetDCDword( hdc, NtGdiSetBkColor, RGB(58, 58, 58), NULL );
+        }
+        else
+        {
+            NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor,
+                                   (item->fState & MF_GRAYED) ? RGB(128, 128, 128) : RGB(255, 255, 255), NULL );
+            NtGdiGetAndSetDCDword( hdc, NtGdiSetBkColor, bg_col, NULL );
+        }
+    }
+    else if (item->fState & MF_HILITE)
     {
         if (menu_bar && !flat_menu)
         {
@@ -2523,7 +2540,14 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
 
     if (menu_bar && (item->fType & MF_SEPARATOR)) goto done;
 
-    if (item->fState & MF_HILITE)
+    if (dark)
+    {
+        HBRUSH br = NtGdiCreateSolidBrush( (item->fState & MF_HILITE) ? RGB(58, 58, 58)
+                                           : (menu_bar ? RGB(32, 32, 32) : RGB(38, 38, 38)), 0 );
+        fill_rect( hdc, &rect, br );
+        NtGdiDeleteObjectApp( br );
+    }
+    else if (item->fState & MF_HILITE)
     {
         if (flat_menu)
         {
@@ -2554,12 +2578,15 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
         rc.left -= MENU_COL_SPACE / 2 + 1;
         rc.top = 3;
         rc.bottom = menu->Height - 3;
-        if (flat_menu)
+        if (flat_menu || dark)
         {
-            oldPen = NtGdiSelectPen( hdc, get_sys_color_pen( COLOR_BTNSHADOW ));
+            HPEN sep_pen = dark ? NtGdiCreatePen( PS_SOLID, 1, RGB(66, 66, 70), 0 )
+                                : get_sys_color_pen( COLOR_BTNSHADOW );
+            oldPen = NtGdiSelectPen( hdc, sep_pen );
             NtGdiMoveTo( hdc, rc.left, rc.top, NULL );
             NtGdiLineTo( hdc, rc.left, rc.bottom );
             NtGdiSelectPen( hdc, oldPen );
+            if (dark) NtGdiDeleteObjectApp( sep_pen );
         }
         else
             draw_rect_edge( hdc, &rc, EDGE_ETCHED, BF_LEFT, 1 );
@@ -2573,12 +2600,15 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
 
         InflateRect( &rc, -1, 0 );
         rc.top = ( rc.top + rc.bottom) / 2;
-        if (flat_menu)
+        if (flat_menu || dark)
         {
-            oldPen = NtGdiSelectPen( hdc, get_sys_color_pen( COLOR_BTNSHADOW ));
+            HPEN sep_pen = dark ? NtGdiCreatePen( PS_SOLID, 1, RGB(66, 66, 70), 0 )
+                                : get_sys_color_pen( COLOR_BTNSHADOW );
+            oldPen = NtGdiSelectPen( hdc, sep_pen );
             NtGdiMoveTo( hdc, rc.left, rc.top, NULL );
             NtGdiLineTo( hdc, rc.right, rc.top );
             NtGdiSelectPen( hdc, oldPen );
+            if (dark) NtGdiDeleteObjectApp( sep_pen );
         }
         else
             draw_rect_edge( hdc, &rc, EDGE_ETCHED, BF_TOP, 1 );
@@ -2708,7 +2738,7 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
 
         if (item->fState & MF_GRAYED)
         {
-            if (!(item->fState & MF_HILITE) )
+            if (!dark && !(item->fState & MF_HILITE) )
             {
                 ++rect.left; ++rect.top; ++rect.right; ++rect.bottom;
                 NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor, RGB(0xff, 0xff, 0xff), NULL );
@@ -2736,7 +2766,7 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
 
             if (item->fState & MF_GRAYED)
             {
-                if (!(item->fState & MF_HILITE) )
+                if (!dark && !(item->fState & MF_HILITE) )
                 {
                     ++rect.left; ++rect.top; ++rect.right; ++rect.bottom;
                     NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor, RGB(0xff, 0xff, 0xff), NULL );
@@ -2762,6 +2792,7 @@ done:
 DWORD WINAPI NtUserDrawMenuBarTemp( HWND hwnd, HDC hdc, RECT *rect, HMENU handle, HFONT font )
 {
     BOOL flat_menu = FALSE;
+    BOOL dark = is_window_dark_mode( hwnd );
     HFONT prev_font = 0;
     struct menu *menu;
     UINT i, retvalue;
@@ -2786,11 +2817,27 @@ DWORD WINAPI NtUserDrawMenuBarTemp( HWND hwnd, HDC hdc, RECT *rect, HMENU handle
 
     rect->bottom = rect->top + menu->Height;
 
-    fill_rect( hdc, rect, get_sys_color_brush( flat_menu ? COLOR_MENUBAR : COLOR_MENU ));
+    if (dark)
+    {
+        HBRUSH br = NtGdiCreateSolidBrush( RGB(32, 32, 32), 0 );
+        HPEN pen = NtGdiCreatePen( PS_SOLID, 1, RGB(51, 51, 51), 0 );
+        HPEN prev_pen;
+        fill_rect( hdc, rect, br );
+        NtGdiDeleteObjectApp( br );
+        prev_pen = NtGdiSelectPen( hdc, pen );
+        NtGdiMoveTo( hdc, rect->left, rect->bottom, NULL );
+        NtGdiLineTo( hdc, rect->right, rect->bottom );
+        NtGdiSelectPen( hdc, prev_pen );
+        NtGdiDeleteObjectApp( pen );
+    }
+    else
+    {
+        fill_rect( hdc, rect, get_sys_color_brush( flat_menu ? COLOR_MENUBAR : COLOR_MENU ));
 
-    NtGdiSelectPen( hdc, get_sys_color_pen( COLOR_3DFACE ));
-    NtGdiMoveTo( hdc, rect->left, rect->bottom, NULL );
-    NtGdiLineTo( hdc, rect->right, rect->bottom );
+        NtGdiSelectPen( hdc, get_sys_color_pen( COLOR_3DFACE ));
+        NtGdiMoveTo( hdc, rect->left, rect->bottom, NULL );
+        NtGdiLineTo( hdc, rect->right, rect->bottom );
+    }
 
     if (menu->nItems)
     {
@@ -2882,7 +2929,9 @@ static int frame_rect( HDC hdc, const RECT *rect, HBRUSH hbrush )
 static void draw_popup_menu( HWND hwnd, HDC hdc, HMENU hmenu )
 {
     HBRUSH prev_hrush, brush = get_sys_color_brush( COLOR_MENU );
+    HBRUSH dark_brush = NULL;
     struct menu *menu = unsafe_menu_ptr( hmenu );
+    BOOL dark = is_window_dark_mode( (menu && menu->hwndOwner) ? menu->hwndOwner : hwnd );
     RECT rect;
 
     TRACE( "wnd=%p dc=%p menu=%p\n", hwnd, hdc, hmenu );
@@ -2890,6 +2939,11 @@ static void draw_popup_menu( HWND hwnd, HDC hdc, HMENU hmenu )
     get_client_rect( hwnd, &rect, get_thread_dpi() );
 
     if (menu && menu->hbrBack) brush = menu->hbrBack;
+    else if (dark)
+    {
+        dark_brush = NtGdiCreateSolidBrush( RGB(38, 38, 38), 0 );
+        if (dark_brush) brush = dark_brush;
+    }
     if ((prev_hrush = NtGdiSelectBrush( hdc, brush ))
         && NtGdiSelectFont( hdc, get_menu_font( FALSE )))
     {
@@ -2903,7 +2957,13 @@ static void draw_popup_menu( HWND hwnd, HDC hdc, HMENU hmenu )
             BOOL flat_menu = FALSE;
 
             NtUserSystemParametersInfo( SPI_GETFLATMENU, 0, &flat_menu, 0 );
-            if (flat_menu)
+            if (dark)
+            {
+                HBRUSH brd = NtGdiCreateSolidBrush( RGB(66, 66, 70), 0 );
+                frame_rect( hdc, &rect, brd );
+                NtGdiDeleteObjectApp( brd );
+            }
+            else if (flat_menu)
                 frame_rect( hdc, &rect, get_sys_color_brush( COLOR_BTNSHADOW ));
             else
                 draw_rect_edge( hdc, &rect, EDGE_RAISED, BF_RECT, 1 );
@@ -2929,6 +2989,11 @@ static void draw_popup_menu( HWND hwnd, HDC hdc, HMENU hmenu )
         {
             NtGdiSelectBrush( hdc, prev_hrush );
         }
+    }
+    if (dark_brush)
+    {
+        NtGdiSelectBrush( hdc, prev_hrush );
+        NtGdiDeleteObjectApp( dark_brush );
     }
 }
 

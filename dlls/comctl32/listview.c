@@ -293,6 +293,7 @@ typedef struct tagLISTVIEW_INFO
 
   /* colors */
   HBRUSH hBkBrush;
+  BOOL bCustomBk;
   COLORREF clrBk;
   COLORREF clrText;
   COLORREF clrTextBk;
@@ -1088,6 +1089,9 @@ static inline DWORD notify_customdraw (const LISTVIEW_INFO *infoPtr, DWORD dwDra
 
 static void prepaint_setup (const LISTVIEW_INFO *infoPtr, HDC hdc, const NMLVCUSTOMDRAW *cd, BOOL SubItem)
 {
+    BOOL gnome = mui_is_gnome_style();
+    BOOL dark = mui_is_window_dark(infoPtr->hwndSelf);
+    const struct mui_theme_tokens *tok = mui_tokens_for(gnome, dark);
     COLORREF backcolor, textcolor;
 
     backcolor = cd->clrTextBk;
@@ -1100,21 +1104,21 @@ static void prepaint_setup (const LISTVIEW_INFO *infoPtr, HDC hdc, const NMLVCUS
         {
             if (infoPtr->bFocus)
             {
-                backcolor = MUI_ACCENT_SOFT_HOVER;
-                textcolor = MUI_TEXT_PRIMARY;
+                backcolor = tok->accent_soft_hover;
+                textcolor = tok->text_primary;
             }
             else if (infoPtr->dwStyle & LVS_SHOWSELALWAYS)
             {
-                backcolor = RGB(230, 230, 230);
-                textcolor = MUI_TEXT_PRIMARY;
+                backcolor = dark ? tok->surface_hover : RGB(230, 230, 230);
+                textcolor = tok->text_primary;
             }
         }
     }
 
     if (backcolor == CLR_DEFAULT)
-        backcolor = comctl32_color.clrWindow;
+        backcolor = dark ? tok->surface_card : comctl32_color.clrWindow;
     if (textcolor == CLR_DEFAULT)
-        textcolor = comctl32_color.clrWindowText;
+        textcolor = dark ? tok->text_primary : comctl32_color.clrWindowText;
 
     /* Set the text attributes */
     SetBkColor(hdc, backcolor);
@@ -4618,7 +4622,16 @@ static void LISTVIEW_DrawBackgroundBitmap(const LISTVIEW_INFO *infoPtr, HDC hdc,
  */
 static BOOL LISTVIEW_FillBkgnd(const LISTVIEW_INFO *infoPtr, HDC hdc, const RECT *lprcBox)
 {
-    if (infoPtr->hBkBrush)
+    if (!infoPtr->bCustomBk && mui_is_window_dark(infoPtr->hwndSelf))
+    {
+        HBRUSH br = CreateSolidBrush(mui_tokens_for(mui_is_gnome_style(), TRUE)->surface_card);
+        if (br)
+        {
+            FillRect(hdc, lprcBox, br);
+            DeleteObject(br);
+        }
+    }
+    else if (infoPtr->hBkBrush)
     {
         TRACE("(hdc=%p, lprcBox=%s, hBkBrush=%p)\n", hdc, wine_dbgstr_rect(lprcBox), infoPtr->hBkBrush);
 
@@ -11685,6 +11698,7 @@ LISTVIEW_WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
     return LISTVIEW_Scroll(infoPtr, (INT)wParam, (INT)lParam);
 
   case LVM_SETBKCOLOR:
+    infoPtr->bCustomBk = ((COLORREF)lParam != CLR_NONE);
     return LISTVIEW_SetBkColor(infoPtr, (COLORREF)lParam);
 
   case LVM_SETBKIMAGEA:

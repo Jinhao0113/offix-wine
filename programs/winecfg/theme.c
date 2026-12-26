@@ -405,6 +405,7 @@ static void do_apply_theme (HWND dialog, int themeIndex, int colorIndex, int siz
 static BOOL updating_ui;
 static BOOL theme_dirty;
 static BOOL ui_style_dirty;
+static BOOL color_mode_dirty;
 
 static void enable_size_and_color_controls (HWND dialog, BOOL enable)
 {
@@ -452,7 +453,8 @@ static void init_dialog (HWND dialog)
     SendDlgItemMessageW( dialog, IDC_THEME_APPCOMBO, CB_ADDSTRING, 0, (LPARAM)apps_theme_str );
 
     apps_use_light_theme = get_app_theme();
-    SendDlgItemMessageW( dialog, IDC_THEME_APPCOMBO, CB_SETCURSEL, app_themes[apps_use_light_theme].value, 0 );
+    SendDlgItemMessageW( dialog, IDC_THEME_APPCOMBO, CB_SETCURSEL, apps_use_light_theme ? 0 : 1, 0 );
+    color_mode_dirty = FALSE;
 
     {
         WCHAR style_str[256];
@@ -488,6 +490,8 @@ static void update_dialog (HWND dialog)
     theme_dirty = FALSE;
     SendDlgItemMessageW( dialog, IDC_UI_STYLE_COMBO, CB_SETCURSEL, mui_is_gnome_style() ? 1 : 0, 0 );
     ui_style_dirty = FALSE;
+    SendDlgItemMessageW( dialog, IDC_THEME_APPCOMBO, CB_SETCURSEL, get_app_theme() ? 0 : 1, 0 );
+    color_mode_dirty = FALSE;
 
     SendDlgItemMessageW(dialog, IDC_SYSPARAM_SIZE_UD, UDM_SETRANGE, 0, MAKELONG(100, 8));
 
@@ -510,25 +514,34 @@ static void on_theme_changed(HWND dialog) {
         enable_size_and_color_controls (dialog, TRUE);
     }
 
-    index = SendMessageW (GetDlgItem (dialog, IDC_THEME_APPCOMBO), CB_GETCURSEL, 0, 0);
-    set_reg_key_dword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                      L"AppsUseLightTheme", !index);
-    set_reg_key_dword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                      L"SystemUsesLightTheme", !index);
-
     theme_dirty = TRUE;
 }
 
 static void apply_theme(HWND dialog)
 {
     int themeIndex, colorIndex, sizeIndex;
+    BOOL need_restyle = FALSE;
 
     if (ui_style_dirty)
     {
         int sel = SendDlgItemMessageW(dialog, IDC_UI_STYLE_COMBO, CB_GETCURSEL, 0, 0);
         mui_set_style(sel == 1 ? MUI_STYLE_GNOME : MUI_STYLE_WIN10);
         ui_style_dirty = FALSE;
+        need_restyle = TRUE;
+    }
+
+    if (color_mode_dirty)
+    {
+        int sel = SendDlgItemMessageW(dialog, IDC_THEME_APPCOMBO, CB_GETCURSEL, 0, 0);
+        mui_set_dark_mode(sel == 1);
+        color_mode_dirty = FALSE;
+        need_restyle = TRUE;
+    }
+
+    if (need_restyle)
+    {
         SendMessageW(GetParent(dialog), WM_WINECFG_RESTYLE, 0, 0);
+        SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"ImmersiveColorSet");
         SendNotifyMessageW(HWND_BROADCAST, WM_THEMECHANGED, 0, 0);
     }
 
@@ -545,6 +558,8 @@ static void apply_theme(HWND dialog)
     theme_dirty = FALSE;
     SendDlgItemMessageW( dialog, IDC_UI_STYLE_COMBO, CB_SETCURSEL, mui_is_gnome_style() ? 1 : 0, 0 );
     ui_style_dirty = FALSE;
+    SendDlgItemMessageW( dialog, IDC_THEME_APPCOMBO, CB_SETCURSEL, get_app_theme() ? 0 : 1, 0 );
+    color_mode_dirty = FALSE;
 }
 
 static struct
@@ -1261,7 +1276,7 @@ ThemeDlgProc (HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
                     switch (LOWORD(wParam))
                     {
                         case IDC_UI_STYLE_COMBO: ui_style_dirty = TRUE; break;
-                        case IDC_THEME_APPCOMBO: /* fall through */
+                        case IDC_THEME_APPCOMBO: color_mode_dirty = TRUE; break;
                         case IDC_THEME_THEMECOMBO: on_theme_changed(hDlg); break;
                         case IDC_THEME_COLORCOMBO: /* fall through */
                         case IDC_THEME_SIZECOMBO: theme_dirty = TRUE; break;

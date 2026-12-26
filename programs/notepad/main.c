@@ -32,6 +32,7 @@
 #include "main.h"
 #include "dialog.h"
 #include "notepad_res.h"
+#include "wine/modern_ui.h"
 
 NOTEPAD_GLOBALS Globals;
 static ATOM aFINDMSGSTRING;
@@ -124,6 +125,7 @@ static VOID NOTEPAD_SaveSettingToRegistry(void)
                 REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, NULL, &hkey, &disp) == ERROR_SUCCESS)
     {
         DWORD data;
+        UINT dpi;
         WINDOWPLACEMENT wndpl;
 
         wndpl.length = sizeof(WINDOWPLACEMENT);
@@ -154,8 +156,11 @@ static VOID NOTEPAD_SaveSettingToRegistry(void)
         SET_NOTEPAD_REG(hkey, L"bStatusBar",       Globals.bStatusBar);
 #undef SET_NOTEPAD_REG
 
+        dpi = GetDpiForWindow(Globals.hMainWnd);
+        if (!dpi) dpi = Globals.iDpi ? Globals.iDpi : 96;
+
         /* Store the current value as 10 * twips */
-        data = MulDiv(abs(Globals.lfFont.lfHeight), 720, GetDpiForWindow(Globals.hMainWnd));
+        data = MulDiv(abs(Globals.lfFont.lfHeight), 720, dpi);
         RegSetValueExW(hkey, L"iPointSize", 0, REG_DWORD, (LPBYTE)&data, sizeof(DWORD));
 
         RegSetValueExW(hkey, L"lfFaceName", 0, REG_SZ, (LPBYTE)&Globals.lfFont.lfFaceName,
@@ -181,6 +186,10 @@ static VOID NOTEPAD_LoadSettingFromRegistry(void)
 {
     HKEY hkey;
     INT base_length, dx, dy;
+    UINT dpi = GetDpiForSystem();
+
+    if (!dpi) dpi = 96;
+    Globals.iDpi = dpi;
 
     base_length = (GetSystemMetrics(SM_CXSCREEN) > GetSystemMetrics(SM_CYSCREEN))?
         GetSystemMetrics(SM_CYSCREEN) : GetSystemMetrics(SM_CXSCREEN);
@@ -196,7 +205,7 @@ static VOID NOTEPAD_LoadSettingFromRegistry(void)
     Globals.iMarginRight = 2000;
     Globals.bStatusBar = TRUE;
     
-    Globals.lfFont.lfHeight         = -12;
+    Globals.lfFont.lfHeight         = -MulDiv(110, dpi, 720);
     Globals.lfFont.lfWidth          = 0;
     Globals.lfFont.lfEscapement     = 0;
     Globals.lfFont.lfOrientation    = 0;
@@ -208,8 +217,8 @@ static VOID NOTEPAD_LoadSettingFromRegistry(void)
     Globals.lfFont.lfOutPrecision   = OUT_DEFAULT_PRECIS;
     Globals.lfFont.lfClipPrecision  = CLIP_DEFAULT_PRECIS;
     Globals.lfFont.lfQuality        = DEFAULT_QUALITY;
-    Globals.lfFont.lfPitchAndFamily = FIXED_PITCH | FF_DONTCARE;
-    lstrcpyW(Globals.lfFont.lfFaceName, L"System");
+    Globals.lfFont.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
+    lstrcpyW(Globals.lfFont.lfFaceName, L"Consolas");
 
     LoadStringW(Globals.hInstance, STRING_PAGESETUP_HEADERVALUE,
                 Globals.szHeader, ARRAY_SIZE(Globals.szHeader));
@@ -220,7 +229,7 @@ static VOID NOTEPAD_LoadSettingFromRegistry(void)
     {
         WORD  data_helper[MAX_PATH];
         DWORD type, size;
-        int point_size;
+        int point_size = 0;
 
 #define QUERY_NOTEPAD_REG(hkey, value_name, ret) do { DWORD type, data; DWORD size = sizeof(DWORD); if(RegQueryValueExW(hkey, value_name, 0, &type, (LPBYTE)&data, &size) == ERROR_SUCCESS) if(type == REG_DWORD) ret = data; } while(0)
         QUERY_NOTEPAD_REG(hkey, L"fWrap",            Globals.bWrapLongLines);
@@ -253,12 +262,19 @@ static VOID NOTEPAD_LoadSettingFromRegistry(void)
         if(RegQueryValueExW(hkey, L"iPointSize", 0, &type, (LPBYTE)&point_size, &size) == ERROR_SUCCESS)
             if(type == REG_DWORD && point_size)
                 /* The value is stored as 10 * twips */
-                Globals.lfFont.lfHeight = -MulDiv(abs(point_size), GetDpiForWindow(GetDesktopWindow()), 720);
+                Globals.lfFont.lfHeight = -MulDiv(abs(point_size), dpi, 720);
 
         size = sizeof(Globals.lfFont.lfFaceName);
         if(RegQueryValueExW(hkey, L"lfFaceName", 0, &type, (LPBYTE)&data_helper, &size) == ERROR_SUCCESS)
             if(type == REG_SZ)
                 lstrcpyW(Globals.lfFont.lfFaceName, data_helper);
+
+        if (!lstrcmpiW(Globals.lfFont.lfFaceName, L"System") && (!point_size || abs(point_size) <= 90))
+        {
+            Globals.lfFont.lfHeight = -MulDiv(110, dpi, 720);
+            Globals.lfFont.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
+            lstrcpyW(Globals.lfFont.lfFaceName, L"Consolas");
+        }
 
         size = sizeof(Globals.szHeader);
         if(RegQueryValueExW(hkey, L"szHeader", 0, &type, (LPBYTE)&data_helper, &size) == ERROR_SUCCESS)
@@ -513,6 +529,20 @@ LRESULT CALLBACK EDIT_CallBackProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
 }
 
 
+static void NOTEPAD_UpdateThemeColors(HWND hWnd)
+{
+    const struct mui_theme_tokens *tok;
+    mui_invalidate_style_cache();
+    tok = mui_tokens();
+    if (Globals.hEditBg) DeleteObject(Globals.hEditBg);
+    Globals.hEditBg = CreateSolidBrush(tok->surface_card);
+    if (Globals.hEdit)
+        SendMessageW(Globals.hEdit, WM_THEMECHANGED, 0, 0);
+    if (Globals.hStatusBar)
+        SendMessageW(Globals.hStatusBar, WM_THEMECHANGED, 0, 0);
+    RedrawWindow(hWnd, NULL, NULL, RDW_FRAME | RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
 /***********************************************************************
  *
  *           NOTEPAD_WndProc
@@ -551,6 +581,7 @@ static LRESULT WINAPI NOTEPAD_WndProc(HWND hWnd, UINT msg, WPARAM wParam,
         DWORD dwStyle = WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL |
                         ES_AUTOVSCROLL | ES_MULTILINE | ES_NOHIDESEL;
         RECT rc;
+        UINT dpi;
         GetClientRect(hWnd, &rc);
 
         if (!Globals.bWrapLongLines) dwStyle |= WS_HSCROLL | ES_AUTOHSCROLL;
@@ -560,6 +591,12 @@ static LRESULT WINAPI NOTEPAD_WndProc(HWND hWnd, UINT msg, WPARAM wParam,
                              NULL, Globals.hInstance, NULL);
 
         SetWindowSubclass(Globals.hEdit, EDIT_CallBackProc, 0, 0);
+        dpi = GetDpiForWindow(hWnd);
+        if (dpi && Globals.iDpi && dpi != Globals.iDpi)
+        {
+            Globals.lfFont.lfHeight = -MulDiv(abs(Globals.lfFont.lfHeight), dpi, Globals.iDpi);
+            Globals.iDpi = dpi;
+        }
         Globals.hFont = CreateFontIndirectW(&Globals.lfFont);
         SendMessageW(Globals.hEdit, WM_SETFONT, (WPARAM)Globals.hFont, FALSE);
         SendMessageW(Globals.hEdit, EM_LIMITTEXT, 0, 0);
@@ -570,8 +607,29 @@ static LRESULT WINAPI NOTEPAD_WndProc(HWND hWnd, UINT msg, WPARAM wParam,
         Globals.lastLn = -1;
         Globals.lastCol = -1;
         UpdateStatusBar();
+        NOTEPAD_UpdateThemeColors(hWnd);
         break;
     }
+
+    case WM_CTLCOLOREDIT:
+        if ((HWND)lParam == Globals.hEdit)
+        {
+            const struct mui_theme_tokens *tok = mui_tokens();
+            HDC hdc = (HDC)wParam;
+            SetTextColor(hdc, tok->text_primary);
+            SetBkColor(hdc, tok->surface_card);
+            return (LRESULT)(Globals.hEditBg ? Globals.hEditBg : GetSysColorBrush(COLOR_WINDOW));
+        }
+        return DefWindowProcW(hWnd, msg, wParam, lParam);
+
+    case WM_THEMECHANGED:
+        NOTEPAD_UpdateThemeColors(hWnd);
+        break;
+
+    case WM_SETTINGCHANGE:
+        if (!lParam || !wcsicmp((const WCHAR *)lParam, L"ImmersiveColorSet"))
+            NOTEPAD_UpdateThemeColors(hWnd);
+        break;
 
     case WM_COMMAND:
         NOTEPAD_MenuCommand(LOWORD(wParam));
@@ -594,6 +652,7 @@ static LRESULT WINAPI NOTEPAD_WndProc(HWND hWnd, UINT msg, WPARAM wParam,
         break;
 
     case WM_DESTROY:
+        if (Globals.hEditBg) { DeleteObject(Globals.hEditBg); Globals.hEditBg = NULL; }
         NOTEPAD_SaveSettingToRegistry();
 
         PostQuitMessage(0);
@@ -621,6 +680,27 @@ static LRESULT WINAPI NOTEPAD_WndProc(HWND hWnd, UINT msg, WPARAM wParam,
     case WM_INITMENUPOPUP:
         NOTEPAD_InitMenuPopup((HMENU)wParam, lParam);
         break;
+
+    case WM_DPICHANGED:
+    {
+        UINT new_dpi = HIWORD(wParam);
+        const RECT *rc = (const RECT *)lParam;
+
+        if (new_dpi && Globals.iDpi && new_dpi != Globals.iDpi)
+        {
+            HFONT old_font = Globals.hFont;
+
+            Globals.lfFont.lfHeight = -MulDiv(abs(Globals.lfFont.lfHeight), new_dpi, Globals.iDpi);
+            Globals.iDpi = new_dpi;
+            Globals.hFont = CreateFontIndirectW(&Globals.lfFont);
+            SendMessageW(Globals.hEdit, WM_SETFONT, (WPARAM)Globals.hFont, TRUE);
+            if (old_font) DeleteObject(old_font);
+        }
+        if (rc)
+            SetWindowPos(hWnd, NULL, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        break;
+    }
 
     default:
         return DefWindowProcW(hWnd, msg, wParam, lParam);

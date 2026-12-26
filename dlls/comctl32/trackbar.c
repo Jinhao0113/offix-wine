@@ -483,9 +483,10 @@ TRACKBAR_DrawChannel (const TRACKBAR_INFO *infoPtr, HDC hdc)
 
     if (!gnome)
     {
+        const struct mui_theme_tokens *tok = mui_tokens_for( FALSE, mui_is_window_dark( infoPtr->hwndSelf ) );
         /* Authentic Windows 10 4px rectangular trackbar channel */
-        mui_draw_round_rect(hdc, &rcChannel, 0.0f, RGB(231, 234, 234), RGB(231, 234, 234), 1.0f,
-                            RGB(214, 214, 214), 1.0f, 1.0f);
+        mui_draw_round_rect(hdc, &rcChannel, 0.0f, tok->surface_track, tok->surface_track, 1.0f,
+                            tok->border_subtle, 1.0f, 1.0f);
         return;
     }
 
@@ -776,11 +777,14 @@ TRACKBAR_DrawThumb (TRACKBAR_INFO *infoPtr, HDC hdc)
         int h = infoPtr->rcThumb.bottom - infoPtr->rcThumb.top;
         BOOL dis = (infoPtr->dwStyle & WS_DISABLED) != 0;
         BOOL drag = (infoPtr->flags & TB_DRAG_MODE) != 0;
-        if (!mui_is_gnome_style())
+        BOOL gnome = mui_is_gnome_style();
+        BOOL dark = mui_is_window_dark( infoPtr->hwndSelf );
+        const struct mui_theme_tokens *tok = mui_tokens_for( gnome, dark );
+        if (!gnome)
         {
             RECT bar = infoPtr->rcThumb;
             int dpi = GetDpiForWindow(infoPtr->hwndSelf);
-            COLORREF col = dis ? RGB(204, 204, 204) : (drag ? RGB(23, 23, 23) : MUI_ACCENT);
+            COLORREF col = dis ? tok->text_disabled : (drag ? tok->border_strong : tok->accent);
             if (infoPtr->dwStyle & TBS_VERT)
             {
                 int cy = (bar.top + bar.bottom) / 2, hh = max(3, mui_scale(4, dpi));
@@ -797,12 +801,13 @@ TRACKBAR_DrawThumb (TRACKBAR_INFO *infoPtr, HDC hdc)
         else
         {
             MUI_CANVAS cv;
-            COLORREF brd = dis ? RGB(210, 210, 212) : (drag ? MUI_ACCENT : RGB(164, 164, 168));
+            COLORREF fill = dark ? tok->btn_face : RGB(255, 255, 255);
+            COLORREF brd = dis ? tok->border_subtle : (drag ? tok->accent : tok->border_default);
             if (w > 2 && h > 2 && mui_canvas_begin(hdc, &cv, w, h))
             {
                 float r_th = 0.45f * (float)min(w, h);
                 mui_canvas_circle(&cv, 0.5f * w, 0.5f * h, r_th,
-                                  RGB(255, 255, 255), RGB(255, 255, 255), 1.0f,
+                                  fill, fill, 1.0f,
                                   brd, drag ? 1.5f : 1.15f, 1.0f);
                 mui_canvas_flush_and_end(hdc, &cv, infoPtr->rcThumb.left, infoPtr->rcThumb.top);
                 return;

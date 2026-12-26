@@ -411,9 +411,25 @@ HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attributenum, LPCVOID attr
 {
     static BOOL once;
 
-    if (!once++) FIXME("(%p, %lx, %p, %lx) stub\n", hwnd, attributenum, attribute, size);
+    TRACE("(%p, %lx, %p, %lx)\n", hwnd, attributenum, attribute, size);
 
     ensure_office_border_hook(hwnd);
+
+    if (attributenum == 19 || attributenum == 20)
+    {
+        BOOL dark;
+        if (!IsWindow(hwnd))
+            return E_HANDLE;
+        if (!attribute || size < sizeof(BOOL))
+            return E_INVALIDARG;
+        dark = *(const BOOL *)attribute != 0;
+        SetPropW(hwnd, L"__WINE_DARK_MODE", (HANDLE)(ULONG_PTR)(dark ? 1 : 2));
+        RedrawWindow(hwnd, NULL, NULL, RDW_FRAME | RDW_INVALIDATE);
+        return S_OK;
+    }
+
+    if (!once++) FIXME("(%p, %lx, %p, %lx) stub\n", hwnd, attributenum, attribute, size);
+
     return S_OK;
 }
 
@@ -489,6 +505,42 @@ BOOL WINAPI DwmDefWindowProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam, 
     return FALSE;
 }
 
+static BOOL dwmapi_global_dark_mode(void)
+{
+    WCHAR env[32];
+    HANDLE hkcu, hkey;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    char buf[64];
+    DWORD len;
+    BOOL dark = FALSE;
+
+    if (GetEnvironmentVariableW(L"WINE_DARK_MODE", env, ARRAY_SIZE(env)) > 0 && env[0])
+    {
+        if (!wcsicmp(env, L"1") || !wcsicmp(env, L"true") || !wcsicmp(env, L"dark"))
+            return TRUE;
+        return FALSE;
+    }
+
+    if (RtlOpenCurrentUser(KEY_READ, &hkcu))
+        return FALSE;
+    RtlInitUnicodeString(&name, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE, hkcu, NULL);
+    if (!NtOpenKey(&hkey, KEY_READ, &attr))
+    {
+        KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
+        RtlInitUnicodeString(&name, L"AppsUseLightTheme");
+        if (!NtQueryValueKey(hkey, &name, KeyValuePartialInformation, info, sizeof(buf), &len) &&
+            info->Type == REG_DWORD && info->DataLength >= sizeof(DWORD))
+        {
+            dark = (*(const DWORD *)info->Data == 0);
+        }
+        NtClose(hkey);
+    }
+    NtClose(hkcu);
+    return dark;
+}
+
 /**********************************************************************
  *           DwmGetWindowAttribute         (DWMAPI.@)
  */
@@ -527,6 +579,27 @@ HRESULT WINAPI DwmGetWindowAttribute(HWND hwnd, DWORD attribute, PVOID pv_attrib
             hr = HRESULT_FROM_WIN32(GetLastError());
 
         SetThreadDpiAwarenessContext(context);
+        break;
+    }
+    case 19:
+    case 20:
+    {
+        BOOL *val = (BOOL *)pv_attribute;
+        ULONG_PTR prop;
+
+        if (!val)
+            return E_INVALIDARG;
+        if (size < sizeof(*val))
+            return E_NOT_SUFFICIENT_BUFFER;
+
+        prop = (ULONG_PTR)GetPropW(hwnd, L"__WINE_DARK_MODE");
+        if (prop == 1)
+            *val = TRUE;
+        else if (prop == 2)
+            *val = FALSE;
+        else
+            *val = dwmapi_global_dark_mode();
+        hr = S_OK;
         break;
     }
     default:

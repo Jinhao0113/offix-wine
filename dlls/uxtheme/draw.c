@@ -1079,14 +1079,17 @@ static HRESULT UXTHEME_DrawBorderBackground(HTHEME hTheme, HDC hdc, int iPartId,
     return UXTHEME_DrawBackgroundFill(hTheme, hdc, iPartId, iStateId, &rt, pOptions);
 }
 
-/* Procedural renderer for Wine's built-in desktop styles (Windows 10 Classic & GNOME Adwaita) */
+/* Procedural renderer for Wine's built-in desktop styles (Windows 10 & GNOME Adwaita, Light & Dark) */
 static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int state, const RECT *rc)
 {
     int w = rc->right - rc->left;
     int h = rc->bottom - rc->top;
     int dpi = tc->dpi > 0 ? (int)tc->dpi : 96;
     BOOL gnome = mui_is_gnome_style();
-    float rad = mui_ctrl_radius(dpi);
+    BOOL dark = tc->is_dark || mui_is_dark_mode();
+    const struct mui_theme_tokens *tok = mui_tokens_for(gnome, dark);
+    float rad = tok->radius_control > 0 ? (float)mui_scale(tok->radius_control, dpi) : 0.0f;
+    float card_rad = tok->radius_card > 0 ? (float)mui_scale(tok->radius_card, dpi) : 0.0f;
     float stroke = (float)mui_scale(10, dpi) * 0.1f;
 
     if (!MSSTYLES_IsModernBuiltinTheme(tc) || w <= 0 || h <= 0)
@@ -1098,30 +1101,30 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
     {
         if (part == BP_PUSHBUTTON || part == BP_PUSHBUTTONDROPDOWN)
         {
-            COLORREF fill = MUI_BTN_FACE, bc = MUI_BTN_BORDER;
+            COLORREF fill = tok->btn_face, bc = tok->btn_border;
             float bw = 1.0f;
 
             if (gnome)
             {
                 if (state == PBS_DEFAULTED || state == PBS_DEFAULTED_ANIMATING)
-                { fill = MUI_ACCENT; bc = RGB(42, 117, 211); }
+                { fill = tok->accent; bc = tok->accent_pressed; }
                 else if (state == PBS_PRESSED)
-                { fill = RGB(206, 206, 206); bc = RGB(184, 184, 184); }
+                { fill = tok->surface_pressed; bc = tok->border_default; }
                 else if (state == PBS_HOT)
-                { fill = RGB(220, 220, 220); bc = RGB(196, 196, 196); }
+                { fill = tok->surface_hover; bc = tok->border_default; }
                 else if (state == PBS_DISABLED)
-                { fill = RGB(242, 242, 242); bc = RGB(222, 222, 222); }
+                { fill = tok->surface_disabled; bc = tok->border_subtle; }
             }
             else
             {
                 if (state == PBS_DEFAULTED || state == PBS_DEFAULTED_ANIMATING)
-                { fill = RGB(225, 225, 225); bc = MUI_ACCENT; bw = 2.0f; }
+                { fill = tok->btn_face; bc = tok->accent; bw = 2.0f; }
                 else if (state == PBS_PRESSED)
-                { fill = RGB(204, 228, 247); bc = RGB(0, 84, 153); }
+                { fill = dark ? tok->surface_pressed : RGB(204, 228, 247); bc = dark ? tok->accent_light : RGB(0, 84, 153); }
                 else if (state == PBS_HOT)
-                { fill = RGB(229, 241, 251); bc = MUI_ACCENT; }
+                { fill = dark ? tok->surface_hover : RGB(229, 241, 251); bc = tok->accent; }
                 else if (state == PBS_DISABLED)
-                { fill = RGB(234, 234, 234); bc = RGB(191, 191, 191); }
+                { fill = tok->surface_disabled; bc = tok->border_subtle; }
             }
             mui_draw_round_rect(hdc, rc, rad, fill, fill, 1.0f, bc, bw, 1.0f);
             return TRUE;
@@ -1137,12 +1140,12 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
 
             if (!gnome)
             {
-                COLORREF fill = dis ? RGB(234, 234, 234) : (pressed ? RGB(204, 228, 247) : (hot ? RGB(243, 249, 254) : RGB(255, 255, 255)));
-                COLORREF brd  = dis ? RGB(188, 188, 188) : (pressed ? RGB(0, 84, 153) : (hot ? MUI_ACCENT : RGB(51, 51, 51)));
+                COLORREF fill = dis ? tok->surface_disabled : (pressed ? tok->surface_pressed : (hot ? tok->surface_hover : tok->surface_card));
+                COLORREF brd  = dis ? tok->border_subtle : (pressed ? tok->accent_pressed : (hot ? tok->accent : tok->border_input));
                 mui_draw_round_rect(hdc, rc, 0.0f, fill, fill, 1.0f, brd, 1.0f, 1.0f);
                 if (checked && mui_canvas_begin(hdc, &cv, w, h))
                 {
-                    COLORREF fg = dis ? RGB(131, 131, 131) : RGB(17, 17, 17);
+                    COLORREF fg = dis ? tok->text_disabled : tok->text_primary;
                     float sw = max(1.45f, (float)(w < h ? w : h) * 0.115f);
                     mui_canvas_line(&cv, w * 0.22f, h * 0.52f, w * 0.42f, h * 0.72f, sw, fg, 1.0f);
                     mui_canvas_line(&cv, w * 0.42f, h * 0.72f, w * 0.78f, h * 0.28f, sw, fg, 1.0f);
@@ -1152,7 +1155,7 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
                 {
                     RECT inner = *rc;
                     int ins = max(3, min(w, h) / 4);
-                    HBRUSH br = CreateSolidBrush(dis ? RGB(160, 160, 160) : MUI_ACCENT);
+                    HBRUSH br = CreateSolidBrush(dis ? tok->text_disabled : tok->accent);
                     InflateRect(&inner, -ins, -ins);
                     FillRect(hdc, &inner, br);
                     DeleteObject(br);
@@ -1166,13 +1169,13 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
                 float r_cb = (float)(w < h ? w : h) * 0.22f;
                 if (checked || mixed)
                 {
-                    fc = dis ? RGB(196, 196, 196) : (pressed ? MUI_ACCENT_PRESSED : MUI_ACCENT);
+                    fc = dis ? tok->border_default : (pressed ? tok->accent_pressed : tok->accent);
                     bc = fc;
                 }
                 else
                 {
-                    fc = dis ? MUI_SURFACE_DISABLED : (pressed ? MUI_SURFACE_PRESSED : MUI_SURFACE_CARD);
-                    bc = dis ? MUI_BORDER_SUBTLE : (hot ? MUI_BORDER_STRONG : RGB(174, 174, 178));
+                    fc = dis ? tok->surface_disabled : (pressed ? tok->surface_pressed : tok->surface_card);
+                    bc = dis ? tok->border_subtle : (hot ? tok->border_strong : tok->border_input);
                 }
                 mui_canvas_round_rect_grad(&cv, 0.0f, 0.0f, (float)w, (float)h,
                                            r_cb, fc, fc, 1.0f, bc, 1.1f, 1.0f);
@@ -1204,25 +1207,25 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
             if (!mui_canvas_begin(hdc, &cv, w, h)) return FALSE;
             if (!gnome)
             {
-                COLORREF fill = dis ? RGB(234, 234, 234) : (pressed ? RGB(204, 228, 247) : RGB(255, 255, 255));
-                COLORREF brd  = dis ? RGB(188, 188, 188) : (hot || pressed ? MUI_ACCENT : RGB(51, 51, 51));
+                COLORREF fill = dis ? tok->surface_disabled : (pressed ? tok->surface_pressed : tok->surface_card);
+                COLORREF brd  = dis ? tok->border_subtle : (hot || pressed ? tok->accent : tok->border_input);
                 mui_canvas_circle(&cv, cx, cy, s * 0.46f, fill, fill, 1.0f, brd, 1.15f, 1.0f);
                 if (checked)
                 {
-                    COLORREF dot = dis ? RGB(131, 131, 131) : (hot ? MUI_ACCENT : RGB(17, 17, 17));
+                    COLORREF dot = dis ? tok->text_disabled : (hot ? tok->accent : tok->text_primary);
                     mui_canvas_circle(&cv, cx, cy, s * 0.23f, dot, dot, 1.0f, 0, 0.0f, 0.0f);
                 }
             }
             else if (checked)
             {
-                COLORREF col = dis ? RGB(196, 196, 196) : (pressed ? MUI_ACCENT_PRESSED : MUI_ACCENT);
+                COLORREF col = dis ? tok->border_default : (pressed ? tok->accent_pressed : tok->accent);
                 mui_canvas_circle(&cv, cx, cy, s * 0.46f, col, col, 1.0f, col, 0.0f, 0.0f);
                 mui_canvas_circle(&cv, cx, cy, s * 0.20f, RGB(255, 255, 255), RGB(255, 255, 255), 1.0f, 0, 0.0f, 0.0f);
             }
             else
             {
-                COLORREF fill = dis ? MUI_SURFACE_DISABLED : (pressed ? MUI_SURFACE_PRESSED : MUI_SURFACE_CARD);
-                COLORREF brd  = dis ? MUI_BORDER_SUBTLE : (hot ? MUI_BORDER_STRONG : RGB(174, 174, 178));
+                COLORREF fill = dis ? tok->surface_disabled : (pressed ? tok->surface_pressed : tok->surface_card);
+                COLORREF brd  = dis ? tok->border_subtle : (hot ? tok->border_strong : tok->border_input);
                 mui_canvas_circle(&cv, cx, cy, s * 0.46f, fill, fill, 1.0f, brd, 1.15f, 1.0f);
             }
             mui_canvas_flush_and_end(hdc, &cv, rc->left, rc->top);
@@ -1230,29 +1233,27 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
         }
         if (part == BP_GROUPBOX)
         {
-            mui_draw_round_rect(hdc, rc, mui_card_radius(dpi),
-                                MUI_SURFACE_CARD, MUI_SURFACE_CARD, 0.0f,
-                                MUI_BORDER_SUBTLE, 1.0f, 1.0f);
+            mui_draw_round_rect(hdc, rc, card_rad,
+                                tok->surface_card, tok->surface_card, 0.0f,
+                                tok->border_subtle, 1.0f, 1.0f);
             return TRUE;
         }
         if (part == BP_COMMANDLINK)
         {
-            COLORREF fc = MUI_SURFACE_CARD, bc = MUI_BORDER_SUBTLE;
+            COLORREF fc = tok->surface_card, bc = tok->border_subtle;
             float bw = 1.0f;
             if (state == CMDLS_HOT)
-            { fc = gnome ? RGB(242, 242, 244) : RGB(242, 248, 253); bc = gnome ? MUI_BORDER_DEFAULT : MUI_ACCENT_BORDER; }
+            { fc = tok->surface_hover; bc = gnome ? tok->border_default : tok->accent_border; }
             else if (state == CMDLS_PRESSED)
-            { fc = gnome ? RGB(232, 232, 235) : RGB(226, 240, 252); bc = MUI_ACCENT; }
+            { fc = tok->surface_pressed; bc = tok->accent; }
             else if (state == CMDLS_DEFAULTED || state == CMDLS_DEFAULTED_ANIMATING)
-            { bc = MUI_ACCENT; bw = gnome ? 1.5f : 1.0f; }
-            else if (!gnome)
-            { fc = MUI_SURFACE_CARD; bc = MUI_BORDER_SUBTLE; }
-            mui_draw_round_rect(hdc, rc, mui_card_radius(dpi), fc, fc, 1.0f, bc, bw, 1.0f);
+            { bc = tok->accent; bw = gnome ? 1.5f : 1.0f; }
+            mui_draw_round_rect(hdc, rc, card_rad, fc, fc, 1.0f, bc, bw, 1.0f);
             return TRUE;
         }
         if (part == BP_COMMANDLINKGLYPH)
         {
-            COLORREF col = (state == CMDLGS_DISABLED) ? MUI_TEXT_DISABLED : MUI_ACCENT;
+            COLORREF col = (state == CMDLGS_DISABLED) ? tok->text_disabled : tok->accent;
             mui_draw_chevron(hdc, rc, 2, col, stroke * 1.45f);
             return TRUE;
         }
@@ -1266,21 +1267,21 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
             if (gnome)
             {
                 float pr = 0.5f * (float)(w < h ? w : h);
-                mui_draw_round_rect(hdc, rc, pr, MUI_SURFACE_TRACK, MUI_SURFACE_TRACK, 1.0f, 0, 0.0f, 0.0f);
+                mui_draw_round_rect(hdc, rc, pr, tok->surface_track, tok->surface_track, 1.0f, 0, 0.0f, 0.0f);
             }
             else
             {
-                mui_draw_round_rect(hdc, rc, 0.0f, RGB(230, 230, 230), RGB(230, 230, 230), 1.0f,
-                                    RGB(188, 188, 188), 1.0f, 1.0f);
+                mui_draw_round_rect(hdc, rc, 0.0f, tok->surface_track, tok->surface_track, 1.0f,
+                                    tok->border_default, 1.0f, 1.0f);
             }
             return TRUE;
         }
         if (part == PP_FILL || part == PP_FILLVERT)
         {
-            COLORREF fc = MUI_PROGRESS_NORMAL;
+            COLORREF fc = tok->progress_normal;
             float pr = gnome ? (0.5f * (float)(w < h ? w : h)) : 0.0f;
-            if (state == PBFS_ERROR) fc = MUI_PROGRESS_ERROR;
-            else if (state == PBFS_PAUSED) fc = MUI_PROGRESS_PAUSED;
+            if (state == PBFS_ERROR) fc = tok->progress_error;
+            else if (state == PBFS_PAUSED) fc = tok->progress_paused;
             mui_draw_round_rect(hdc, rc, pr, fc, fc, 1.0f, 0, 0.0f, 0.0f);
             return TRUE;
         }
@@ -1309,8 +1310,8 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
             hot     = (state == EPSN_HOT);
             dis     = (state == EPSN_DISABLED);
         }
-        fill = dis ? MUI_SURFACE_SUBTLE : MUI_SURFACE_CARD;
-        brd  = dis ? MUI_BORDER_SUBTLE : (focused ? MUI_ACCENT : (hot ? MUI_BORDER_STRONG : MUI_BORDER_INPUT));
+        fill = dis ? tok->surface_subtle : tok->surface_card;
+        brd  = dis ? tok->border_subtle : (focused ? tok->accent : (hot ? tok->border_strong : tok->border_input));
         mui_draw_round_rect(hdc, rc, rad, fill, fill, 1.0f,
                             brd, (gnome && focused) ? 1.6f : 1.0f, 1.0f);
         return TRUE;
@@ -1324,8 +1325,8 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
             BOOL focused = (part == CP_BORDER && state == CBB_FOCUSED) || (part == CP_READONLY && state == CBRO_PRESSED);
             BOOL hot     = (part == CP_BORDER && state == CBB_HOT) || (part == CP_READONLY && state == CBRO_HOT) || (part == 0 && state == CBXS_HOT);
             BOOL dis     = (part == CP_READONLY ? state == CBRO_DISABLED : state == CBB_DISABLED);
-            COLORREF fill = dis ? MUI_SURFACE_SUBTLE : (part == CP_READONLY && hot ? MUI_SURFACE_HOVER : MUI_SURFACE_CARD);
-            COLORREF brd  = dis ? MUI_BORDER_SUBTLE : (focused ? MUI_ACCENT : (hot ? MUI_BORDER_STRONG : MUI_BORDER_INPUT));
+            COLORREF fill = dis ? tok->surface_subtle : (part == CP_READONLY && hot ? tok->surface_hover : tok->surface_card);
+            COLORREF brd  = dis ? tok->border_subtle : (focused ? tok->accent : (hot ? tok->border_strong : tok->border_input));
             mui_draw_round_rect(hdc, rc, rad, fill, fill, 1.0f,
                                 brd, (gnome && focused) ? 1.6f : 1.0f, 1.0f);
             return TRUE;
@@ -1339,9 +1340,9 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
                 RECT btn_rc = *rc;
                 InflateRect(&btn_rc, -1, -1);
                 mui_draw_round_rect(hdc, &btn_rc, gnome ? (float)mui_scale(4, dpi) : 0.0f,
-                                    MUI_SURFACE_HOVER, MUI_SURFACE_HOVER, 1.0f, 0, 0.0f, 0.0f);
+                                    tok->surface_hover, tok->surface_hover, 1.0f, 0, 0.0f, 0.0f);
             }
-            mui_draw_chevron(hdc, rc, 0, dis ? MUI_TEXT_DISABLED : MUI_TEXT_PRIMARY, stroke * 1.25f);
+            mui_draw_chevron(hdc, rc, 0, dis ? tok->text_disabled : tok->text_primary, stroke * 1.25f);
             return TRUE;
         }
     }
@@ -1353,9 +1354,9 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
         {
             if (!gnome)
             {
-                COLORREF fill = (state == TIS_SELECTED) ? RGB(255, 255, 255) :
-                                (state == TIS_HOT) ? RGB(229, 241, 251) : RGB(240, 240, 240);
-                COLORREF brd  = (state == TIS_HOT) ? MUI_ACCENT : RGB(217, 217, 217);
+                COLORREF fill = (state == TIS_SELECTED) ? tok->surface_card :
+                                (state == TIS_HOT) ? tok->surface_hover : tok->surface_app;
+                COLORREF brd  = (state == TIS_HOT) ? tok->accent : tok->border_subtle;
                 HBRUSH fbr = CreateSolidBrush(fill);
                 HPEN pen = CreatePen(PS_SOLID, 1, brd), oldp;
                 FillRect(hdc, rc, fbr);
@@ -1380,27 +1381,27 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
                 RECT bar = { rc->left + mui_scale(6, dpi), rc->bottom - mui_scale(2, dpi),
                              rc->right - mui_scale(6, dpi), rc->bottom };
                 if (bar.right > bar.left)
-                    mui_draw_round_rect(hdc, &bar, 1.0f, MUI_ACCENT, MUI_ACCENT, 1.0f, 0, 0.0f, 0.0f);
+                    mui_draw_round_rect(hdc, &bar, 1.0f, tok->accent, tok->accent, 1.0f, 0, 0.0f, 0.0f);
             }
             else if (state == TIS_HOT)
             {
                 RECT pill = *rc;
                 InflateRect(&pill, -1, -1);
                 mui_draw_round_rect(hdc, &pill, (float)mui_scale(5, dpi),
-                                    MUI_SURFACE_HOVER, MUI_SURFACE_HOVER, 1.0f, 0, 0.0f, 0.0f);
+                                    tok->surface_hover, tok->surface_hover, 1.0f, 0, 0.0f, 0.0f);
             }
             return TRUE;
         }
         if (part == TABP_PANE)
         {
-            mui_draw_round_rect(hdc, rc, mui_card_radius(dpi),
-                                MUI_SURFACE_CARD, MUI_SURFACE_CARD, 1.0f,
-                                MUI_BORDER_SUBTLE, 1.0f, 1.0f);
+            mui_draw_round_rect(hdc, rc, card_rad,
+                                tok->surface_card, tok->surface_card, 1.0f,
+                                tok->border_subtle, 1.0f, 1.0f);
             return TRUE;
         }
         if (part == TABP_BODY || part == TABP_AEROWIZARDBODY)
         {
-            HBRUSH br = CreateSolidBrush(MUI_SURFACE_CARD);
+            HBRUSH br = CreateSolidBrush(tok->surface_card);
             FillRect(hdc, rc, br);
             DeleteObject(br);
             return TRUE;
@@ -1415,12 +1416,12 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
             if (gnome)
             {
                 float pr = 0.5f * (float)(w < h ? w : h);
-                mui_draw_round_rect(hdc, rc, pr, MUI_SURFACE_TRACK, MUI_SURFACE_TRACK, 1.0f, 0, 0.0f, 0.0f);
+                mui_draw_round_rect(hdc, rc, pr, tok->surface_track, tok->surface_track, 1.0f, 0, 0.0f, 0.0f);
             }
             else
             {
-                mui_draw_round_rect(hdc, rc, 0.0f, RGB(231, 234, 234), RGB(231, 234, 234), 1.0f,
-                                    RGB(214, 214, 214), 1.0f, 1.0f);
+                mui_draw_round_rect(hdc, rc, 0.0f, tok->surface_track, tok->surface_track, 1.0f,
+                                    tok->border_subtle, 1.0f, 1.0f);
             }
             return TRUE;
         }
@@ -1431,7 +1432,7 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
             if (!gnome)
             {
                 RECT bar = *rc;
-                COLORREF col = dis ? RGB(204, 204, 204) : (hot ? RGB(23, 23, 23) : MUI_ACCENT);
+                COLORREF col = dis ? tok->text_disabled : (hot ? tok->border_strong : tok->accent);
                 if (part == TKP_THUMBVERT || part == TKP_THUMBLEFT || part == TKP_THUMBRIGHT)
                 {
                     int cy = (bar.top + bar.bottom) / 2, hh = max(3, mui_scale(4, dpi));
@@ -1449,10 +1450,11 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
             {
                 MUI_CANVAS cv;
                 float s = (float)(w < h ? w : h);
-                COLORREF brd = dis ? RGB(210, 210, 212) : (hot ? MUI_ACCENT : RGB(164, 164, 168));
+                COLORREF fill = dark ? tok->btn_face : RGB(255, 255, 255);
+                COLORREF brd = dis ? tok->border_subtle : (hot ? tok->accent : tok->border_default);
                 if (!mui_canvas_begin(hdc, &cv, w, h)) return FALSE;
                 mui_canvas_circle(&cv, 0.5f * w, 0.5f * h, s * 0.45f,
-                                  RGB(255, 255, 255), RGB(255, 255, 255), 1.0f,
+                                  fill, fill, 1.0f,
                                   brd, hot ? 1.5f : 1.15f, 1.0f);
                 mui_canvas_flush_and_end(hdc, &cv, rc->left, rc->top);
                 return TRUE;
@@ -1463,7 +1465,7 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
     /* 7. SCROLLBAR */
     if (!wcsicmp(tc->szClassName, L"Scrollbar"))
     {
-        COLORREF trk_col = gnome ? RGB(250, 250, 250) : RGB(240, 240, 240);
+        COLORREF trk_col = dark ? tok->surface_subtle : (gnome ? RGB(250, 250, 250) : RGB(240, 240, 240));
         if (part >= SBP_LOWERTRACKHORZ && part <= SBP_UPPERTRACKVERT)
         {
             HBRUSH br = CreateSolidBrush(trk_col);
@@ -1479,8 +1481,13 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
             DeleteObject(br);
             if (gnome)
             {
-                COLORREF c = (state == SCRBS_PRESSED) ? RGB(120, 120, 126) :
-                             (state == SCRBS_HOT || state == SCRBS_HOVER) ? RGB(150, 150, 156) : RGB(184, 184, 188);
+                COLORREF c;
+                if (dark)
+                    c = (state == SCRBS_PRESSED) ? RGB(150, 150, 156) :
+                        (state == SCRBS_HOT || state == SCRBS_HOVER) ? RGB(122, 122, 128) : RGB(94, 94, 100);
+                else
+                    c = (state == SCRBS_PRESSED) ? RGB(120, 120, 126) :
+                        (state == SCRBS_HOT || state == SCRBS_HOVER) ? RGB(150, 150, 156) : RGB(184, 184, 188);
                 if (part == SBP_THUMBBTNVERT) InflateRect(&pill, -max(3, w / 4), -2);
                 else InflateRect(&pill, -2, -max(3, h / 4));
                 mui_draw_round_rect(hdc, &pill, 0.5f * (float)min(pill.right - pill.left, pill.bottom - pill.top),
@@ -1488,8 +1495,13 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
             }
             else
             {
-                COLORREF c = (state == SCRBS_PRESSED) ? RGB(96, 96, 96) :
-                             (state == SCRBS_HOT || state == SCRBS_HOVER) ? RGB(166, 166, 166) : RGB(205, 205, 205);
+                COLORREF c;
+                if (dark)
+                    c = (state == SCRBS_PRESSED) ? RGB(130, 130, 130) :
+                        (state == SCRBS_HOT || state == SCRBS_HOVER) ? RGB(104, 104, 104) : RGB(78, 78, 78);
+                else
+                    c = (state == SCRBS_PRESSED) ? RGB(96, 96, 96) :
+                        (state == SCRBS_HOT || state == SCRBS_HOVER) ? RGB(166, 166, 166) : RGB(205, 205, 205);
                 if (part == SBP_THUMBBTNVERT) InflateRect(&pill, -1, 0);
                 else InflateRect(&pill, 0, -1);
                 mui_draw_round_rect(hdc, &pill, 0.0f, c, c, 1.0f, 0, 0.0f, 0.0f);
@@ -1504,7 +1516,14 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
             BOOL dis = FALSE;
             BOOL hot = (state == ABS_UPHOT || state == ABS_DOWNHOT || state == ABS_LEFTHOT || state == ABS_RIGHTHOT);
             BOOL prs = (state == ABS_UPPRESSED || state == ABS_DOWNPRESSED || state == ABS_LEFTPRESSED || state == ABS_RIGHTPRESSED);
-            HBRUSH br = CreateSolidBrush((!gnome && prs) ? RGB(96, 96, 96) : ((!gnome && hot) ? RGB(218, 218, 218) : trk_col));
+            COLORREF abg = trk_col;
+            COLORREF afg;
+            HBRUSH br;
+            if (!gnome && prs)
+                abg = dark ? RGB(96, 96, 96) : RGB(96, 96, 96);
+            else if (!gnome && hot)
+                abg = dark ? RGB(58, 58, 58) : RGB(218, 218, 218);
+            br = CreateSolidBrush(abg);
             FillRect(hdc, rc, br);
             DeleteObject(br);
             if ((state >= ABS_UPNORMAL && state <= ABS_UPDISABLED) || state == ABS_UPHOVER)
@@ -1515,10 +1534,12 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
             { dir = 3; dis = (state == ABS_LEFTDISABLED); }
             else
             { dir = 2; dis = (state == ABS_RIGHTDISABLED); }
+            if (dark)
+                afg = dis ? RGB(96, 96, 96) : ((!gnome && prs) ? RGB(255, 255, 255) : RGB(192, 192, 192));
+            else
+                afg = dis ? RGB(190, 190, 190) : ((!gnome && prs) ? RGB(255, 255, 255) : RGB(96, 96, 96));
             if (!gnome || hot || prs)
-                mui_draw_chevron(hdc, rc, dir,
-                                 dis ? RGB(190, 190, 190) : ((!gnome && prs) ? RGB(255, 255, 255) : RGB(96, 96, 96)),
-                                 stroke * 1.2f);
+                mui_draw_chevron(hdc, rc, dir, afg, stroke * 1.2f);
             return TRUE;
         }
     }
@@ -1530,10 +1551,11 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
         {
             BOOL hot = (state == HIS_HOT || state == HIS_SORTEDHOT || state == HIS_ICONHOT || state == HIS_ICONSORTEDHOT);
             BOOL pressed = (state == HIS_PRESSED || state == HIS_SORTEDPRESSED);
-            COLORREF bg = gnome ? (pressed ? MUI_SURFACE_PRESSED : (hot ? MUI_SURFACE_HOVER : RGB(246, 246, 246)))
-                                : (pressed ? RGB(188, 228, 249) : (hot ? RGB(217, 235, 249) : RGB(255, 255, 255)));
+            COLORREF bg = gnome ? (pressed ? tok->surface_pressed : (hot ? tok->surface_hover : (dark ? tok->surface_subtle : RGB(246, 246, 246))))
+                                : (pressed ? (dark ? tok->surface_pressed : RGB(188, 228, 249))
+                                           : (hot ? (dark ? tok->surface_hover : RGB(217, 235, 249)) : tok->surface_card));
             HBRUSH br = CreateSolidBrush(bg);
-            HPEN pen = CreatePen(PS_SOLID, 1, gnome ? MUI_BORDER_SUBTLE : RGB(229, 229, 229)), oldp;
+            HPEN pen = CreatePen(PS_SOLID, 1, tok->border_subtle), oldp;
             FillRect(hdc, rc, br);
             DeleteObject(br);
             oldp = SelectObject(hdc, pen);
@@ -1547,7 +1569,7 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
         }
         if (part == HP_HEADERSORTARROW)
         {
-            mui_draw_chevron(hdc, rc, (state == HSAS_SORTEDUP) ? 1 : 0, MUI_TEXT_SECONDARY, stroke * 1.2f);
+            mui_draw_chevron(hdc, rc, (state == HSAS_SORTEDUP) ? 1 : 0, tok->text_secondary, stroke * 1.2f);
             return TRUE;
         }
     }
@@ -1556,10 +1578,10 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
     if (!wcsicmp(tc->szClassName, L"Listview") && part == LVP_LISTITEM)
     {
         RECT item_rc = *rc;
-        COLORREF fill = MUI_ACCENT_SOFT_HOVER, brd = gnome ? fill : MUI_ACCENT_BORDER;
-        if (state == LISS_HOT) { fill = MUI_ACCENT_SOFT; brd = fill; }
-        else if (state == LISS_HOTSELECTED) { fill = MUI_ACCENT_SOFT_HOVER; brd = MUI_ACCENT; }
-        else if (state == LISS_SELECTEDNOTFOCUS) { fill = RGB(226, 226, 226); brd = fill; }
+        COLORREF fill = tok->accent_soft_hover, brd = gnome ? fill : tok->accent_border;
+        if (state == LISS_HOT) { fill = tok->accent_soft; brd = fill; }
+        else if (state == LISS_HOTSELECTED) { fill = tok->accent_soft_hover; brd = tok->accent; }
+        else if (state == LISS_SELECTEDNOTFOCUS) { fill = tok->surface_hover; brd = fill; }
         mui_draw_round_rect(hdc, &item_rc, gnome ? (float)mui_scale(4, dpi) : 0.0f, fill, fill, 1.0f, brd, 1.0f, 1.0f);
         return TRUE;
     }
@@ -1568,17 +1590,17 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
         if (part == TVP_TREEITEM)
         {
             RECT item_rc = *rc;
-            COLORREF fill = MUI_ACCENT_SOFT_HOVER, brd = gnome ? fill : MUI_ACCENT_BORDER;
-            if (state == TREIS_HOT) { fill = MUI_ACCENT_SOFT; brd = fill; }
-            else if (state == TREIS_HOTSELECTED) { fill = MUI_ACCENT_SOFT_HOVER; brd = MUI_ACCENT; }
-            else if (state == TREIS_SELECTEDNOTFOCUS) { fill = RGB(226, 226, 226); brd = fill; }
+            COLORREF fill = tok->accent_soft_hover, brd = gnome ? fill : tok->accent_border;
+            if (state == TREIS_HOT) { fill = tok->accent_soft; brd = fill; }
+            else if (state == TREIS_HOTSELECTED) { fill = tok->accent_soft_hover; brd = tok->accent; }
+            else if (state == TREIS_SELECTEDNOTFOCUS) { fill = tok->surface_hover; brd = fill; }
             mui_draw_round_rect(hdc, &item_rc, gnome ? (float)mui_scale(4, dpi) : 0.0f, fill, fill, 1.0f, brd, 1.0f, 1.0f);
             return TRUE;
         }
         if (part == TVP_GLYPH || part == TVP_HOTGLYPH)
         {
             int dir = (state == GLPS_OPENED) ? 0 : 2;
-            mui_draw_chevron(hdc, rc, dir, (part == TVP_HOTGLYPH) ? MUI_ACCENT : MUI_TEXT_SECONDARY, stroke * 1.25f);
+            mui_draw_chevron(hdc, rc, dir, (part == TVP_HOTGLYPH) ? tok->accent : tok->text_secondary, stroke * 1.25f);
             return TRUE;
         }
     }
@@ -1587,8 +1609,8 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
     if (!wcsicmp(tc->szClassName, L"Tooltip") && (part == TTP_STANDARD || part == TTP_BALLOON))
     {
         mui_draw_round_rect(hdc, rc, gnome ? (float)mui_scale(6, dpi) : 0.0f,
-                            MUI_SURFACE_CARD, MUI_SURFACE_CARD, 1.0f,
-                            MUI_BORDER_DEFAULT, 1.0f, 1.0f);
+                            tok->surface_card, tok->surface_card, 1.0f,
+                            tok->border_default, 1.0f, 1.0f);
         return TRUE;
     }
     if (!wcsicmp(tc->szClassName, L"Spin") && (part >= SPNP_UP && part <= SPNP_DOWNHORZ))
@@ -1597,10 +1619,30 @@ static BOOL UXTHEME_DrawModernProcedural(PTHEME_CLASS tc, HDC hdc, int part, int
         BOOL hot = (state == UPS_HOT || state == UPS_PRESSED);
         BOOL dis = (state == UPS_DISABLED);
         mui_draw_round_rect(hdc, rc, gnome ? (float)mui_scale(3, dpi) : 0.0f,
-                            hot ? MUI_SURFACE_HOVER : MUI_BTN_FACE,
-                            hot ? MUI_SURFACE_HOVER : MUI_BTN_FACE, 1.0f,
-                            MUI_BTN_BORDER, 1.0f, 1.0f);
-        mui_draw_chevron(hdc, rc, dir, dis ? MUI_TEXT_DISABLED : MUI_TEXT_PRIMARY, stroke * 1.1f);
+                            hot ? tok->surface_hover : tok->btn_face,
+                            hot ? tok->surface_hover : tok->btn_face, 1.0f,
+                            tok->btn_border, 1.0f, 1.0f);
+        mui_draw_chevron(hdc, rc, dir, dis ? tok->text_disabled : tok->text_primary, stroke * 1.1f);
+        return TRUE;
+    }
+
+    /* 11. STATUS */
+    if (!wcsicmp(tc->szClassName, L"Status") && (part == 0 || part == SP_PANE || part == SP_GRIPPERPANE))
+    {
+        HBRUSH br = CreateSolidBrush(tok->surface_subtle);
+        HPEN pen = CreatePen(PS_SOLID, 1, tok->border_subtle), oldp;
+        FillRect(hdc, rc, br);
+        DeleteObject(br);
+        oldp = SelectObject(hdc, pen);
+        MoveToEx(hdc, rc->left, rc->top, NULL);
+        LineTo(hdc, rc->right, rc->top);
+        if (part == SP_PANE || part == SP_GRIPPERPANE)
+        {
+            MoveToEx(hdc, rc->right - 1, rc->top + 2, NULL);
+            LineTo(hdc, rc->right - 1, rc->bottom - 2);
+        }
+        SelectObject(hdc, oldp);
+        DeleteObject(pen);
         return TRUE;
     }
 

@@ -79,10 +79,24 @@ static inline int *mui_style_cache_val_ptr(void)
     return &cached;
 }
 
+static inline DWORD *mui_dark_cache_tick_ptr(void)
+{
+    static DWORD last_tick = 0;
+    return &last_tick;
+}
+
+static inline int *mui_dark_cache_val_ptr(void)
+{
+    static int cached = -1;
+    return &cached;
+}
+
 static inline void mui_invalidate_style_cache(void)
 {
     *mui_style_cache_val_ptr() = -1;
     *mui_style_cache_tick_ptr() = 0;
+    *mui_dark_cache_val_ptr() = -1;
+    *mui_dark_cache_tick_ptr() = 0;
 }
 
 static inline enum mui_ui_style mui_parse_style_str(const WCHAR *s)
@@ -147,7 +161,93 @@ static inline void mui_set_style(enum mui_ui_style style)
     mui_invalidate_style_cache();
 }
 
-static inline const struct mui_theme_tokens *mui_tokens(void)
+static inline BOOL mui_is_dark_mode(void)
+{
+    int *cached = mui_dark_cache_val_ptr();
+    DWORD *last_tick = mui_dark_cache_tick_ptr();
+    DWORD now = GetTickCount();
+    WCHAR buf[32];
+    HKEY hkey;
+
+    if (*cached >= 0 && (now - *last_tick) < 250)
+        return *cached != 0;
+
+    buf[0] = 0;
+    if (GetEnvironmentVariableW(L"WINE_DARK_MODE", buf, ARRAY_SIZE(buf)) > 0 && buf[0])
+    {
+        if (!wcsicmp(buf, L"1") || !wcsicmp(buf, L"true") || !wcsicmp(buf, L"dark"))
+            *cached = 1;
+        else if (!wcsicmp(buf, L"0") || !wcsicmp(buf, L"false") || !wcsicmp(buf, L"light"))
+            *cached = 0;
+        else
+            *cached = 0;
+        *last_tick = now;
+        return *cached != 0;
+    }
+
+    *cached = 0;
+    if (!RegOpenKeyExW(HKEY_CURRENT_USER,
+                       L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                       0, KEY_READ, &hkey))
+    {
+        DWORD type = 0, val = 1, sz = sizeof(val);
+        if (!RegQueryValueExW(hkey, L"AppsUseLightTheme", NULL, &type, (BYTE *)&val, &sz) &&
+            type == REG_DWORD)
+        {
+            *cached = (val == 0) ? 1 : 0;
+        }
+        RegCloseKey(hkey);
+    }
+
+    *last_tick = now;
+    return *cached != 0;
+}
+
+static inline void mui_set_dark_mode(BOOL dark)
+{
+    DWORD val = dark ? 0 : 1;
+    HKEY hkey;
+    if (!RegCreateKeyExW(HKEY_CURRENT_USER,
+                         L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                         0, NULL, 0, KEY_WRITE, NULL, &hkey, NULL))
+    {
+        RegSetValueExW(hkey, L"AppsUseLightTheme", 0, REG_DWORD,
+                       (const BYTE *)&val, sizeof(val));
+        RegSetValueExW(hkey, L"SystemUsesLightTheme", 0, REG_DWORD,
+                       (const BYTE *)&val, sizeof(val));
+        RegCloseKey(hkey);
+    }
+    mui_invalidate_style_cache();
+}
+
+static inline BOOL mui_is_window_dark(HWND hwnd)
+{
+    if (hwnd)
+    {
+        HANDLE prop = GetPropW(hwnd, L"__WINE_UXTHEME_DARK");
+        if ((ULONG_PTR)prop == 1) return TRUE;
+        if ((ULONG_PTR)prop == 2) return FALSE;
+        prop = GetPropW(hwnd, L"__WINE_DARK_MODE");
+        if ((ULONG_PTR)prop == 1) return TRUE;
+        if ((ULONG_PTR)prop == 2) return FALSE;
+        {
+#ifdef _USER32_
+            HWND root = NtUserGetAncestor(hwnd, GA_ROOT);
+#else
+            HWND root = GetAncestor(hwnd, GA_ROOT);
+#endif
+            if (root && root != hwnd)
+            {
+                prop = GetPropW(root, L"__WINE_DARK_MODE");
+                if ((ULONG_PTR)prop == 1) return TRUE;
+                if ((ULONG_PTR)prop == 2) return FALSE;
+            }
+        }
+    }
+    return mui_is_dark_mode();
+}
+
+static inline const struct mui_theme_tokens *mui_tokens_for(BOOL gnome, BOOL dark)
 {
     static const struct mui_theme_tokens win10_tokens =
     {
@@ -237,7 +337,102 @@ static inline const struct mui_theme_tokens *mui_tokens(void)
         6                   /* radius_card: 6px Adwaita */
     };
 
-    return (mui_get_style() == MUI_STYLE_GNOME) ? &gnome_tokens : &win10_tokens;
+    static const struct mui_theme_tokens win10_dark_tokens =
+    {
+        /* Surfaces */
+        RGB(32,  32,  32),  /* surface_app */
+        RGB(28,  28,  28),  /* surface_sidebar */
+        RGB(43,  43,  43),  /* surface_card */
+        RGB(38,  38,  38),  /* surface_subtle */
+        RGB(58,  58,  58),  /* surface_hover */
+        RGB(70,  70,  70),  /* surface_pressed */
+        RGB(40,  40,  40),  /* surface_disabled */
+        RGB(56,  56,  56),  /* surface_track */
+        /* Buttons */
+        RGB(56,  56,  56),  /* btn_face */
+        RGB(85,  85,  85),  /* btn_border */
+        /* Borders */
+        RGB(61,  61,  61),  /* border_subtle */
+        RGB(82,  82,  82),  /* border_default */
+        RGB(102, 102, 102), /* border_input */
+        RGB(170, 170, 170), /* border_strong */
+        /* Accent */
+        RGB(0,   120, 215), /* accent */
+        RGB(76,  194, 255), /* accent_light */
+        RGB(26,  138, 228), /* accent_hover */
+        RGB(0,   99,  177), /* accent_pressed */
+        RGB(42,  60,  78),  /* accent_soft */
+        RGB(50,  82,  114), /* accent_soft_hover */
+        RGB(76,  154, 220), /* accent_border */
+        /* Progress */
+        RGB(6,   176, 37),  /* progress_normal */
+        RGB(218, 203, 38),  /* progress_paused */
+        RGB(232, 72,  72),  /* progress_error */
+        /* Status */
+        RGB(247, 181, 0),   /* warning */
+        RGB(232, 17,  35),  /* danger */
+        /* Text */
+        RGB(255, 255, 255), /* text_primary */
+        RGB(204, 204, 204), /* text_secondary */
+        RGB(154, 154, 154), /* text_muted */
+        RGB(115, 115, 115), /* text_disabled */
+        /* Radii */
+        0,
+        0
+    };
+
+    static const struct mui_theme_tokens gnome_dark_tokens =
+    {
+        /* Surfaces */
+        RGB(36,  36,  36),  /* surface_app */
+        RGB(46,  46,  46),  /* surface_sidebar */
+        RGB(48,  48,  48),  /* surface_card */
+        RGB(42,  42,  42),  /* surface_subtle */
+        RGB(62,  62,  64),  /* surface_hover */
+        RGB(76,  76,  80),  /* surface_pressed */
+        RGB(44,  44,  44),  /* surface_disabled */
+        RGB(62,  62,  64),  /* surface_track */
+        /* Buttons */
+        RGB(60,  60,  62),  /* btn_face */
+        RGB(82,  82,  86),  /* btn_border */
+        /* Borders */
+        RGB(66,  66,  70),  /* border_subtle */
+        RGB(84,  84,  88),  /* border_default */
+        RGB(98,  98,  104), /* border_input */
+        RGB(154, 154, 160), /* border_strong */
+        /* Accent */
+        RGB(53,  132, 228), /* accent */
+        RGB(120, 174, 237), /* accent_light */
+        RGB(74,  144, 232), /* accent_hover */
+        RGB(42,  111, 194), /* accent_pressed */
+        RGB(44,  58,  76),  /* accent_soft */
+        RGB(52,  78,  110), /* accent_soft_hover */
+        RGB(98,  160, 234), /* accent_border */
+        /* Progress */
+        RGB(53,  132, 228), /* progress_normal */
+        RGB(229, 165, 10),  /* progress_paused */
+        RGB(224, 27,  36),  /* progress_error */
+        /* Status */
+        RGB(229, 165, 10),  /* warning */
+        RGB(224, 27,  36),  /* danger */
+        /* Text */
+        RGB(255, 255, 255), /* text_primary */
+        RGB(192, 191, 188), /* text_secondary */
+        RGB(154, 153, 150), /* text_muted */
+        RGB(115, 115, 118), /* text_disabled */
+        /* Radii */
+        6,
+        6
+    };
+
+    if (gnome)
+        return dark ? &gnome_dark_tokens : &gnome_tokens;
+    return dark ? &win10_dark_tokens : &win10_tokens;
+}
+
+static inline const struct mui_theme_tokens *mui_tokens(void)
+{
+    return mui_tokens_for(mui_is_gnome_style(), mui_is_dark_mode());
 }
 
 /* Dynamic theme token macros (automatically reflect active Win10 or GNOME theme) */
@@ -879,7 +1074,6 @@ static inline void mui_draw_spinner(HDC hdc, const RECT *rc, int phase_0_1000, C
     MUI_CANVAS cv;
     int w = rc->right - rc->left;
     int h = rc->bottom - rc->top;
-    BOOL gnome = mui_is_gnome_style();
     DWORD bg_px;
     float s, cx, cy, ring_r, ring_sw, start_deg;
     COLORREF trk_col, act_col;
@@ -898,8 +1092,8 @@ static inline void mui_draw_spinner(HDC hdc, const RECT *rc, int phase_0_1000, C
     cy      = 0.5f * (float)h;
     ring_r  = 0.375f * s;
     ring_sw = mui_maxf(2.0f, s * 0.095f);
-    trk_col = gnome ? RGB(220, 220, 220) : RGB(222, 222, 222);
-    act_col = gnome ? RGB(53, 132, 228)  : RGB(0, 120, 215);
+    trk_col = mui_tokens()->surface_track;
+    act_col = mui_tokens()->accent;
 
     mui_canvas_ring(&cv, cx, cy, ring_r, ring_sw, trk_col, 1.0f);
     start_deg = ((float)(phase_0_1000 % 1000) * 0.36f) - 90.0f;

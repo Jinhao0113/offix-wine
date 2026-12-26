@@ -19270,8 +19270,8 @@ msgid "&Theme:"
 msgstr "主题(&T):"
 
 #: programs/winecfg/winecfg.rc:298
-msgid "&WinRT theme:"
-msgstr "WinRT 主题(&W):"
+msgid "&Color mode:"
+msgstr "颜色模式(&M):"
 
 #: programs/winecfg/winecfg.rc:300
 msgid "&Install theme..."

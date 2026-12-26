@@ -21,6 +21,7 @@
 
 #include "user_private.h"
 #include "controls.h"
+#include "wine/modern_ui.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(scroll);
@@ -166,11 +167,112 @@ static void SCROLL_DrawInterior( HWND hwnd, HDC hdc, INT nBar,
     SelectObject( hdc, hSaveBrush );
 }
 
+static void SCROLL_DrawDarkBar( HWND hwnd, HDC hdc, const RECT *rect, INT arrowSize,
+                                INT thumbPos, INT thumbSize, BOOL vertical,
+                                BOOL arrows, BOOL interior, UINT enable_flags,
+                                BOOL top_pressed, BOOL bottom_pressed )
+{
+    BOOL gnome = mui_is_gnome_style();
+    const struct mui_theme_tokens *tok = mui_tokens_for( gnome, TRUE );
+    int dpi = GetDpiForWindow( hwnd );
+    float stroke = max( 1.0f, (float)mui_scale( 10, dpi ) * 0.1f );
+    HBRUSH trk_br = CreateSolidBrush( tok->surface_subtle );
+
+    FillRect( hdc, rect, trk_br );
+    DeleteObject( trk_br );
+
+    if (arrows && arrowSize)
+    {
+        RECT r1 = *rect, r2 = *rect;
+        COLORREF dis_col = RGB(96, 96, 96);
+        COLORREF act_col = RGB(192, 192, 192);
+        if (vertical)
+        {
+            r1.bottom = r1.top + arrowSize;
+            r2.top = r2.bottom - arrowSize;
+        }
+        else
+        {
+            r1.right = r1.left + arrowSize;
+            r2.left = r2.right - arrowSize;
+        }
+        if (top_pressed)
+        {
+            HBRUSH pbr = CreateSolidBrush( RGB(80, 80, 84) );
+            FillRect( hdc, &r1, pbr );
+            DeleteObject( pbr );
+        }
+        if (bottom_pressed)
+        {
+            HBRUSH pbr = CreateSolidBrush( RGB(80, 80, 84) );
+            FillRect( hdc, &r2, pbr );
+            DeleteObject( pbr );
+        }
+        mui_draw_chevron( hdc, &r1, vertical ? 1 : 3,
+                          (enable_flags & ESB_DISABLE_LTUP) ? dis_col : (top_pressed ? RGB(255, 255, 255) : act_col),
+                          stroke * 1.2f );
+        mui_draw_chevron( hdc, &r2, vertical ? 0 : 2,
+                          (enable_flags & ESB_DISABLE_RTDN) ? dis_col : (bottom_pressed ? RGB(255, 255, 255) : act_col),
+                          stroke * 1.2f );
+    }
+
+    if (interior && thumbPos && thumbSize > 0)
+    {
+        RECT thumb = *rect;
+        COLORREF tc = gnome ? RGB(94, 94, 100) : RGB(78, 78, 78);
+        if (vertical)
+        {
+            thumb.top += thumbPos;
+            thumb.bottom = min( rect->bottom - arrowSize, thumb.top + thumbSize );
+            InflateRect( &thumb, gnome ? -max( 3, (thumb.right - thumb.left) / 4 ) : -2, -1 );
+        }
+        else
+        {
+            thumb.left += thumbPos;
+            thumb.right = min( rect->right - arrowSize, thumb.left + thumbSize );
+            InflateRect( &thumb, -1, gnome ? -max( 3, (thumb.bottom - thumb.top) / 4 ) : -2 );
+        }
+        if (thumb.right > thumb.left && thumb.bottom > thumb.top)
+        {
+            float rad = gnome ? 0.5f * (float)min( thumb.right - thumb.left, thumb.bottom - thumb.top ) : 0.0f;
+            mui_draw_round_rect( hdc, &thumb, rad, tc, tc, 1.0f, 0, 0.0f, 0.0f );
+        }
+    }
+}
+
 void WINAPI USER_ScrollBarDraw( HWND hwnd, HDC hdc, INT nBar, enum SCROLL_HITTEST hit_test,
                                 const struct SCROLL_TRACKING_INFO *tracking_info, BOOL arrows,
                                 BOOL interior, RECT *rect, UINT enable_flags, INT arrowSize,
                                 INT thumbPos, INT thumbSize, BOOL vertical )
 {
+    if (mui_is_window_dark( hwnd ))
+    {
+        if (nBar == SB_CTL)
+        {
+            DWORD style = GetWindowLongW( hwnd, GWL_STYLE );
+            if (style & (SBS_SIZEGRIP | SBS_SIZEBOX))
+            {
+                HBRUSH br = CreateSolidBrush( mui_tokens_for( mui_is_gnome_style(), TRUE )->surface_subtle );
+                FillRect( hdc, rect, br );
+                DeleteObject( br );
+                return;
+            }
+        }
+        {
+            BOOL cap = (vertical == tracking_info->vertical && GetCapture() == hwnd);
+            SCROLL_DrawDarkBar( hwnd, hdc, rect, arrowSize, thumbPos, thumbSize, vertical,
+                                arrows, interior, enable_flags,
+                                cap && hit_test == tracking_info->hit_test && hit_test == SCROLL_TOP_ARROW,
+                                cap && hit_test == tracking_info->hit_test && hit_test == SCROLL_BOTTOM_ARROW );
+        }
+        if (hwnd == GetFocus() && nBar == SB_CTL)
+        {
+            if (!vertical) NtUserSetCaretPos( thumbPos + 1, rect->top + 1 );
+            else NtUserSetCaretPos( rect->top + 1, thumbPos + 1 );
+        }
+        return;
+    }
+
     if (nBar == SB_CTL)
     {
         DWORD style = GetWindowLongW( hwnd, GWL_STYLE );

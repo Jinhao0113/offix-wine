@@ -33,6 +33,7 @@
 #include "uxthemedll.h"
 #include "msstyles.h"
 
+#include "wine/modern_ui.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(uxtheme);
@@ -46,6 +47,7 @@ static const WCHAR szThemeManager[] = L"Software\\Microsoft\\Windows\\CurrentVer
 ATOM atDialogThemeEnabled;
 
 static DWORD dwThemeAppProperties = STAP_ALLOW_NONCLIENT | STAP_ALLOW_CONTROLS;
+static int preferred_app_mode = 0; /* 0=Default, 1=AllowDark, 2=ForceDark, 3=ForceLight */
 static ATOM atWindowTheme;
 static ATOM atSubAppName;
 static ATOM atSubIdList;
@@ -640,7 +642,27 @@ static HTHEME open_theme_data(HWND hwnd, LPCWSTR pszClassList, DWORD flags, UINT
             pszUseClassList = pszClassList;
 
         if (pszUseClassList)
-            hTheme = MSSTYLES_OpenThemeClass(pszAppName, pszUseClassList, dpi);
+        {
+            BOOL dark = FALSE;
+            if (pszAppName && !wcsnicmp(pszAppName, L"DarkMode", 8))
+                dark = TRUE;
+            else if (hwnd)
+            {
+                ULONG_PTR ux_prop = (ULONG_PTR)GetPropW(hwnd, L"__WINE_UXTHEME_DARK");
+                if (ux_prop == 1) dark = TRUE;
+                else if (ux_prop == 2) dark = FALSE;
+                else if (preferred_app_mode == 2) dark = TRUE;
+                else if (preferred_app_mode == 3) dark = FALSE;
+                else dark = mui_is_window_dark(hwnd);
+            }
+            else if (preferred_app_mode == 2)
+                dark = TRUE;
+            else if (preferred_app_mode == 3)
+                dark = FALSE;
+            else
+                dark = mui_is_dark_mode();
+            hTheme = MSSTYLES_OpenThemeClass(pszAppName, pszUseClassList, dpi, dark);
+        }
     }
     if(IsWindow(hwnd))
         SetPropW(hwnd, (LPCWSTR)MAKEINTATOM(atWindowTheme), hTheme);
@@ -723,7 +745,13 @@ HRESULT WINAPI SetWindowTheme(HWND hwnd, LPCWSTR pszSubAppName,
     if(SUCCEEDED(hr))
         hr = UXTHEME_SetWindowProperty(hwnd, atSubIdList, pszSubIdList);
     if(SUCCEEDED(hr))
+    {
+        if (pszSubAppName && !wcsnicmp(pszSubAppName, L"DarkMode", 8))
+            SetPropW(hwnd, L"__WINE_UXTHEME_DARK", (HANDLE)(ULONG_PTR)1);
+        else if (pszSubAppName && !pszSubAppName[0])
+            RemovePropW(hwnd, L"__WINE_UXTHEME_DARK");
         SendMessageW(hwnd, WM_THEMECHANGED, 0, 0);
+    }
     return hr;
 }
 
@@ -1302,8 +1330,10 @@ BOOLEAN WINAPI ShouldAppsUseDarkMode(void)
  */
 BOOLEAN WINAPI AllowDarkModeForWindow(HWND hwnd, BOOLEAN allow)
 {
-    FIXME("%p %d: stub\n", hwnd, allow);
-    return FALSE;
+    TRACE("%p %d\n", hwnd, allow);
+    if (!IsWindow(hwnd)) return FALSE;
+    SetPropW(hwnd, L"__WINE_UXTHEME_DARK", (HANDLE)(ULONG_PTR)(allow ? 1 : 2));
+    return allow;
 }
 
 /**********************************************************************
@@ -1312,8 +1342,10 @@ BOOLEAN WINAPI AllowDarkModeForWindow(HWND hwnd, BOOLEAN allow)
  */
 int WINAPI SetPreferredAppMode(int app_mode)
 {
-    FIXME("%d: stub\n", app_mode);
-    return 0;
+    int prev = preferred_app_mode;
+    TRACE("%d\n", app_mode);
+    preferred_app_mode = app_mode;
+    return prev;
 }
 
 /**********************************************************************
@@ -1322,7 +1354,8 @@ int WINAPI SetPreferredAppMode(int app_mode)
  */
 void WINAPI FlushMenuThemes(void)
 {
-    FIXME("stub\n");
+    TRACE("\n");
+    mui_invalidate_style_cache();
 }
 
 /**********************************************************************
@@ -1331,8 +1364,16 @@ void WINAPI FlushMenuThemes(void)
  */
 BOOLEAN WINAPI IsDarkModeAllowedForWindow(HWND hwnd)
 {
-    FIXME("%p: stub\n", hwnd);
-    return FALSE;
+    ULONG_PTR prop;
+    TRACE("%p\n", hwnd);
+    if (!hwnd) return FALSE;
+    prop = (ULONG_PTR)GetPropW(hwnd, L"__WINE_UXTHEME_DARK");
+    if (prop == 1) return TRUE;
+    if (prop == 2) return FALSE;
+    if (preferred_app_mode == 2) return TRUE;
+    if (preferred_app_mode == 3) return FALSE;
+    if (preferred_app_mode == 1) return mui_is_dark_mode();
+    return mui_is_window_dark(hwnd);
 }
 
 /**********************************************************************

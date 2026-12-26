@@ -28,6 +28,7 @@
 #include "uxtheme.h"
 #include "uxthemedll.h"
 #include "vssym32.h"
+#include "wine/modern_ui.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(theme_scroll);
@@ -38,13 +39,14 @@ void WINAPI UXTHEME_ScrollBarDraw(HWND hwnd, HDC dc, INT bar, enum SCROLL_HITTES
                                   INT arrowsize, INT thumbpos, INT thumbsize, BOOL vertical)
 {
     BOOL disabled = !IsWindowEnabled(hwnd);
+    BOOL dark = mui_is_window_dark(hwnd);
     HTHEME theme;
     DWORD style;
 
     if (bar == SB_CTL)
         theme = GetWindowTheme(hwnd);
     else
-        theme = OpenThemeDataForDpi(NULL, WC_SCROLLBARW, GetDpiForWindow(hwnd));
+        theme = OpenThemeDataForDpi(NULL, dark ? L"DarkMode_Explorer::Scrollbar" : WC_SCROLLBARW, GetDpiForWindow(hwnd));
 
     if (!theme)
     {
@@ -64,7 +66,14 @@ void WINAPI UXTHEME_ScrollBarDraw(HWND hwnd, HDC dc, INT bar, enum SCROLL_HITTES
 
         /* Tests show that COLOR_BTNFACE is used instead of DrawThemeParentBackground() for drawing
          * background */
-        FillRect(dc, rect, GetSysColorBrush(COLOR_BTNFACE));
+        if (dark)
+        {
+            HBRUSH br = CreateSolidBrush(mui_tokens_for(mui_is_gnome_style(), TRUE)->surface_subtle);
+            FillRect(dc, rect, br);
+            DeleteObject(br);
+        }
+        else
+            FillRect(dc, rect, GetSysColorBrush(COLOR_BTNFACE));
         DrawThemeBackground(theme, dc, SBP_SIZEBOX, state, rect, NULL);
     } else {
         int uppertrackstate, lowertrackstate, thumbstate;
@@ -73,7 +82,17 @@ void WINAPI UXTHEME_ScrollBarDraw(HWND hwnd, HDC dc, INT bar, enum SCROLL_HITTES
         SIZE grippersize;
 
         if (bar == SB_CTL)
+        {
             track_brush = (HBRUSH)SendMessageW(GetParent(hwnd), WM_CTLCOLORSCROLLBAR, (WPARAM)dc, (LPARAM)hwnd);
+            if (dark && track_brush)
+            {
+                LOGBRUSH lb;
+                if (!GetObjectW(track_brush, sizeof(lb), &lb) ||
+                    lb.lbStyle != BS_SOLID ||
+                    ((GetRValue(lb.lbColor) * 299 + GetGValue(lb.lbColor) * 587 + GetBValue(lb.lbColor) * 114) / 1000) > 180)
+                    track_brush = NULL;
+            }
+        }
 
         if (disabled) {
             uppertrackstate = SCRBS_DISABLED;

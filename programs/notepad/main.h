@@ -43,10 +43,12 @@ typedef struct
   HWND     hFindReplaceDlg;
   HWND     hEdit;
   HFONT    hFont; /* Font used by the edit control */
+  HBRUSH   hEditBg;
   HWND     hStatusBar;
   BOOL     bStatusBar;
   WCHAR*   szStatusString;
   LOGFONTW lfFont;
+  UINT     iDpi;
   BOOL     bWrapLongLines;
   WCHAR    szFindText[MAX_PATH];
   WCHAR    szReplaceText[MAX_PATH];

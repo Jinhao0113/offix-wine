@@ -1171,6 +1171,63 @@ static BOOL nc_is_gnome_style( void )
     return cached != 0;
 }
 
+static BOOL nc_global_dark_mode( void )
+{
+    static int cached = -1;
+    static ULONGLONG last_tick = 0;
+    ULONGLONG now = NtGetTickCount();
+    const char *env;
+    HKEY hkey;
+
+    if (cached >= 0 && (now - last_tick) < 250)
+        return cached != 0;
+
+    env = getenv( "WINE_DARK_MODE" );
+    if (env && env[0])
+    {
+        if (!strcasecmp( env, "1" ) || !strcasecmp( env, "true" ) || !strcasecmp( env, "dark" ))
+            cached = 1;
+        else
+            cached = 0;
+        last_tick = now;
+        return cached != 0;
+    }
+
+    cached = 0;
+    if ((hkey = reg_open_hkcu_key( "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize" )))
+    {
+        char buf[64];
+        KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
+        ULONG sz = query_reg_ascii_value( hkey, "AppsUseLightTheme", info, sizeof(buf) );
+        if (sz >= sizeof(DWORD) && info->Type == REG_DWORD)
+            cached = (*(const DWORD *)info->Data == 0) ? 1 : 0;
+        NtClose( hkey );
+    }
+
+    last_tick = now;
+    return cached != 0;
+}
+
+BOOL is_window_dark_mode( HWND hwnd )
+{
+    if (hwnd)
+    {
+        static const WCHAR dark_propW[] = {'_','_','W','I','N','E','_','D','A','R','K','_','M','O','D','E',0};
+        ULONG_PTR prop = (ULONG_PTR)NtUserGetProp( hwnd, dark_propW );
+        HWND root;
+        if (prop == 1) return TRUE;
+        if (prop == 2) return FALSE;
+        root = NtUserGetAncestor( hwnd, GA_ROOT );
+        if (root && root != hwnd)
+        {
+            prop = (ULONG_PTR)NtUserGetProp( root, dark_propW );
+            if (prop == 1) return TRUE;
+            if (prop == 2) return FALSE;
+        }
+    }
+    return nc_global_dark_mode();
+}
+
 static float nc_sqrtf( float x )
 {
     union { float f; unsigned int u; } c;
@@ -1249,13 +1306,19 @@ static HFONT create_modern_nc_font( HDC hdc, const LOGFONTW *base_lf, BOOL gnome
     return NtGdiHfontCreate( &lf, sizeof(lf), 0, 0, NULL );
 }
 
-/* Draw window inner frame matching active desktop theme (Win10 pure white / GNOME #EBEBEB header flush) */
-static void draw_nc_frame( HDC hdc, RECT *rect, BOOL active, DWORD style, DWORD ex_style )
+/* Draw window inner frame matching active desktop theme */
+static void draw_nc_frame( HDC hdc, RECT *rect, BOOL active, DWORD style, DWORD ex_style, BOOL dark )
 {
     INT width, height;
     BOOL gnome = nc_is_gnome_style();
-    COLORREF fill_col = gnome ? (active ? RGB(235, 235, 235) : RGB(242, 242, 242))
-                              : RGB(255, 255, 255);
+    COLORREF fill_col;
+
+    if (gnome)
+        fill_col = dark ? (active ? RGB(46, 46, 46) : RGB(38, 38, 38))
+                        : (active ? RGB(235, 235, 235) : RGB(242, 242, 242));
+    else
+        fill_col = dark ? (active ? RGB(31, 31, 31) : RGB(43, 43, 43))
+                        : RGB(255, 255, 255);
 
     if (style & WS_THICKFRAME)
     {
@@ -1283,10 +1346,17 @@ static void draw_nc_frame( HDC hdc, RECT *rect, BOOL active, DWORD style, DWORD 
 
         if (width > 0 && height > 0)
         {
-            COLORREF c = ((style & (WS_DLGFRAME | WS_THICKFRAME)) || (ex_style & WS_EX_DLGMODALFRAME))
-                         ? fill_col : (gnome ? RGB(190, 190, 190) : (active ? RGB(112, 112, 112) : RGB(170, 170, 170)));
-            HBRUSH br = NtGdiCreateSolidBrush( c, 0 );
-            HBRUSH prev = NtGdiSelectBrush( hdc, br );
+            COLORREF c;
+            HBRUSH br, prev;
+            if ((style & (WS_DLGFRAME | WS_THICKFRAME)) || (ex_style & WS_EX_DLGMODALFRAME))
+                c = fill_col;
+            else if (gnome)
+                c = dark ? RGB(66, 66, 70) : RGB(190, 190, 190);
+            else
+                c = dark ? (active ? RGB(64, 64, 64) : RGB(52, 52, 52))
+                         : (active ? RGB(112, 112, 112) : RGB(170, 170, 170));
+            br = NtGdiCreateSolidBrush( c, 0 );
+            prev = NtGdiSelectBrush( hdc, br );
             NtGdiPatBlt( hdc, rect->left, rect->top, rect->right - rect->left, height, PATCOPY );
             NtGdiPatBlt( hdc, rect->left, rect->top, width, rect->bottom - rect->top, PATCOPY );
             NtGdiPatBlt( hdc, rect->left, rect->bottom - 1, rect->right - rect->left, -height, PATCOPY );
@@ -1298,7 +1368,7 @@ static void draw_nc_frame( HDC hdc, RECT *rect, BOOL active, DWORD style, DWORD 
     }
 }
 
-static HICON get_nc_icon_for_window( HWND hwnd )
+static HICON get_window_own_icon( HWND hwnd )
 {
     HICON icon = 0;
     WND *win = get_win_ptr( hwnd );
@@ -1311,24 +1381,45 @@ static HICON get_nc_icon_for_window( HWND hwnd )
     }
     if (!icon) icon = (HICON) get_class_long_ptr( hwnd, GCLP_HICONSM, FALSE );
     if (!icon) icon = (HICON) get_class_long_ptr( hwnd, GCLP_HICON, FALSE );
+    return icon;
+}
 
-    /* If there is no icon specified and this is not a modal dialog, get the default one. */
-    if (!icon && !(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_DLGMODALFRAME))
-        icon = LoadImageW( 0, (LPCWSTR)IDI_WINLOGO, IMAGE_ICON, get_system_metrics( SM_CXSMICON ),
+static HICON get_nc_icon_for_window( HWND hwnd )
+{
+    HICON icon = get_window_own_icon( hwnd );
+    DWORD ex_style = get_window_long( hwnd, GWL_EXSTYLE );
+
+    if (!icon && !(ex_style & WS_EX_DLGMODALFRAME))
+    {
+        HWND owner = hwnd;
+        int depth;
+        for (depth = 0; depth < 8 && !icon; depth++)
+        {
+            owner = get_window_relative( owner, GW_OWNER );
+            if (!owner) break;
+            icon = get_window_own_icon( owner );
+        }
+    }
+
+    /* If there is no icon specified and this is not a modal dialog, use the generic app icon. */
+    if (!icon && !(ex_style & WS_EX_DLGMODALFRAME))
+        icon = LoadImageW( 0, (LPCWSTR)IDI_APPLICATION, IMAGE_ICON, get_system_metrics( SM_CXSMICON ),
                            get_system_metrics( SM_CYSMICON ), LR_DEFAULTCOLOR | LR_SHARED );
     return icon;
 }
 
-/* Draws the bar part (Win10 white titlebar or GNOME #EBEBEB headerbar) of the caption */
-static void draw_caption_bar( HDC hdc, const RECT *rect, DWORD style, BOOL active, BOOL gradient )
+/* Draws the bar part (Win10 titlebar or GNOME headerbar) of the caption */
+static void draw_caption_bar( HDC hdc, const RECT *rect, DWORD style, BOOL active, BOOL gradient, BOOL dark )
 {
     BOOL gnome = nc_is_gnome_style();
     (void)style;
     (void)gradient;
     if (gnome)
-        nc_fill_solid( hdc, rect, active ? RGB(235, 235, 235) : RGB(242, 242, 242) );
+        nc_fill_solid( hdc, rect, dark ? (active ? RGB(46, 46, 46) : RGB(38, 38, 38))
+                                       : (active ? RGB(235, 235, 235) : RGB(242, 242, 242)) );
     else
-        nc_fill_solid( hdc, rect, RGB(255, 255, 255) );
+        nc_fill_solid( hdc, rect, dark ? (active ? RGB(31, 31, 31) : RGB(43, 43, 43))
+                                       : RGB(255, 255, 255) );
 }
 
 /* Draw the system icon */
@@ -1441,7 +1532,7 @@ static BOOL draw_push_button( HDC dc, RECT *r, UINT flags )
     return TRUE;
 }
 
-static BOOL draw_frame_caption( HDC dc, RECT *r, UINT flags )
+static BOOL draw_frame_caption_themed( HDC dc, RECT *r, UINT flags, BOOL dark )
 {
     BOOL gnome = nc_is_gnome_style();
     BOOL is_close = ((flags & 0xf) == DFCS_CAPTIONCLOSE);
@@ -1466,9 +1557,8 @@ static BOOL draw_frame_caption( HDC dc, RECT *r, UINT flags )
         DWORD bits[64 * 64];
         BITMAPINFO bmi;
         COLORREF sampled = NtGdiGetPixel( dc, r->left, r->top );
-        COLORREF hdr_bg = gnome ? ((sampled != CLR_INVALID) ? sampled : RGB(235, 235, 235))
-                                : (pushed ? (is_close ? RGB(232, 17, 35) : RGB(229, 229, 229)) : RGB(255, 255, 255));
-        COLORREF disc_col = pushed ? RGB(196, 196, 196) : (inactive ? RGB(225, 225, 225) : RGB(214, 214, 214));
+        COLORREF hdr_bg;
+        COLORREF disc_col;
         COLORREF fg_col;
         float cx = 0.5f * (float)bw;
         float cy = 0.5f * (float)bh;
@@ -1478,11 +1568,27 @@ static BOOL draw_frame_caption( HDC dc, RECT *r, UINT flags )
         float sw  = gnome ? 0.72f : 0.55f;
         int x, y;
 
-        if (arm < 2.5f) arm = 2.5f;
         if (gnome)
-            fg_col = inactive ? RGB(148, 148, 152) : RGB(46, 46, 50);
+        {
+            hdr_bg = (sampled != CLR_INVALID) ? sampled : (dark ? RGB(46, 46, 46) : RGB(235, 235, 235));
+            disc_col = dark ? (pushed ? RGB(82, 82, 86) : (inactive ? RGB(52, 52, 54) : RGB(64, 64, 68)))
+                            : (pushed ? RGB(196, 196, 196) : (inactive ? RGB(225, 225, 225) : RGB(214, 214, 214)));
+            fg_col = dark ? (inactive ? RGB(130, 130, 134) : RGB(255, 255, 255))
+                          : (inactive ? RGB(148, 148, 152) : RGB(46, 46, 50));
+        }
         else
-            fg_col = inactive ? RGB(160, 160, 160) : ((pushed && is_close) ? RGB(255, 255, 255) : RGB(0, 0, 0));
+        {
+            COLORREF base_bg = (sampled != CLR_INVALID) ? sampled : (dark ? RGB(31, 31, 31) : RGB(255, 255, 255));
+            hdr_bg = pushed ? (is_close ? RGB(232, 17, 35) : (dark ? RGB(64, 64, 64) : RGB(229, 229, 229)))
+                            : base_bg;
+            disc_col = hdr_bg;
+            if (dark)
+                fg_col = inactive ? RGB(130, 130, 130) : RGB(255, 255, 255);
+            else
+                fg_col = inactive ? RGB(160, 160, 160) : ((pushed && is_close) ? RGB(255, 255, 255) : RGB(0, 0, 0));
+        }
+
+        if (arm < 2.5f) arm = 2.5f;
 
         for (y = 0; y < bh; y++)
         {
@@ -1685,7 +1791,7 @@ static void draw_close_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
 
     if (down) flags |= DFCS_PUSHED;
     if (grayed) flags |= DFCS_INACTIVE;
-    draw_frame_caption( hdc, &rect, flags );
+    draw_frame_caption_themed( hdc, &rect, flags, is_window_dark_mode( hwnd ) );
 }
 
 static void draw_max_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
@@ -1708,7 +1814,7 @@ static void draw_max_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
     rect.right -= 2;
     if (down) flags |= DFCS_PUSHED;
     if (grayed) flags |= DFCS_INACTIVE;
-    draw_frame_caption( hdc, &rect, flags );
+    draw_frame_caption_themed( hdc, &rect, flags, is_window_dark_mode( hwnd ) );
 }
 
 static void draw_min_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
@@ -1734,7 +1840,7 @@ static void draw_min_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
     rect.right -= 2;
     if (down) flags |= DFCS_PUSHED;
     if (grayed) flags |= DFCS_INACTIVE;
-    draw_frame_caption( hdc, &rect, flags );
+    draw_frame_caption_themed( hdc, &rect, flags, is_window_dark_mode( hwnd ) );
 }
 
 static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
@@ -1747,9 +1853,12 @@ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
     HMENU sys_menu;
     BOOL gradient = FALSE;
     BOOL gnome = nc_is_gnome_style();
+    BOOL dark = is_window_dark_mode( hwnd );
+    COLORREF div_col = gnome ? (dark ? RGB(30, 30, 30) : RGB(212, 212, 212))
+                             : (dark ? RGB(51, 51, 51) : RGB(229, 229, 229));
     int len;
 
-    div_pen = NtGdiCreatePen( PS_SOLID, 1, gnome ? RGB(212, 212, 212) : RGB(229, 229, 229), 0 );
+    div_pen = NtGdiCreatePen( PS_SOLID, 1, div_col, 0 );
     prev_pen = NtGdiSelectPen( hdc, div_pen );
     NtGdiMoveTo( hdc, r.left, r.bottom - 1, NULL );
     NtGdiLineTo( hdc, r.right, r.bottom - 1 );
@@ -1759,7 +1868,7 @@ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
     full_r.bottom = r.bottom;
 
     NtUserSystemParametersInfo( SPI_GETGRADIENTCAPTIONS, 0, &gradient, 0 );
-    draw_caption_bar( hdc, &r, style, active, gradient );
+    draw_caption_bar( hdc, &r, style, active, gradient, dark );
 
     /* Win10 shows top-left small system icon; GNOME headerbar keeps left clean for centered title */
     if (!gnome && (style & WS_SYSMENU) && !(ex_style & WS_EX_TOOLWINDOW))
@@ -1812,16 +1921,18 @@ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
                 center_r.right = r.right - 6;
             }
             NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor,
-                                   active ? RGB(46, 46, 50) : RGB(138, 138, 142), NULL );
+                                   dark ? (active ? RGB(255, 255, 255) : RGB(154, 153, 150))
+                                        : (active ? RGB(46, 46, 50) : RGB(138, 138, 142)), NULL );
             NtGdiGetAndSetDCDword( hdc, NtGdiSetBkMode, TRANSPARENT, NULL );
             DrawTextW( hdc, buffer, -1, &center_r,
                        DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_CENTER | DT_END_ELLIPSIS );
         }
         else
         {
-            /* Windows 10 left-aligned regular-weight black title */
+            /* Windows 10 left-aligned regular-weight title */
             NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor,
-                                   active ? RGB(0, 0, 0) : RGB(153, 153, 153), NULL );
+                                   dark ? (active ? RGB(255, 255, 255) : RGB(153, 153, 153))
+                                        : (active ? RGB(0, 0, 0) : RGB(153, 153, 153)), NULL );
             NtGdiGetAndSetDCDword( hdc, NtGdiSetBkMode, TRANSPARENT, NULL );
             r.left += 6;
             DrawTextW( hdc, buffer, -1, &r,
@@ -1856,7 +1967,7 @@ BOOL WINAPI NtUserDrawCaptionTemp( HWND hwnd, HDC hdc, const RECT *rect, HFONT f
     else
     {
         DWORD style = get_window_long( hwnd, GWL_STYLE );
-        draw_caption_bar( hdc, &rc, style, flags & DC_ACTIVE, flags & DC_GRADIENT );
+        draw_caption_bar( hdc, &rc, style, flags & DC_ACTIVE, flags & DC_GRADIENT, is_window_dark_mode( hwnd ) );
     }
 
     /* drawing icon */
@@ -1970,22 +2081,36 @@ static void nc_paint( HWND hwnd, HRGN clip )
     NtGdiSelectPen( hdc, get_sys_color_pen( COLOR_WINDOWFRAME ));
 
     if (has_static_outer_frame( ex_style ))
-        nc_frame_1px( hdc, &rect, nc_is_gnome_style() ? RGB(194, 194, 198) : RGB(130, 135, 144), TRUE );
+    {
+        BOOL dark = is_window_dark_mode( hwnd );
+        nc_frame_1px( hdc, &rect,
+                      nc_is_gnome_style() ? (dark ? RGB(66, 66, 70) : RGB(194, 194, 198))
+                                          : (dark ? RGB(64, 64, 64) : RGB(130, 135, 144)), TRUE );
+    }
     else if (has_big_frame( style, ex_style ))
     {
+        BOOL dark = is_window_dark_mode( hwnd );
         if (nc_is_gnome_style())
         {
-            nc_frame_1px( hdc, &rect, active ? RGB(184, 184, 188) : RGB(206, 206, 210), TRUE );
-            nc_frame_1px( hdc, &rect, active ? RGB(235, 235, 235) : RGB(242, 242, 242), TRUE );
+            nc_frame_1px( hdc, &rect,
+                          dark ? RGB(66, 66, 70)
+                               : (active ? RGB(184, 184, 188) : RGB(206, 206, 210)), TRUE );
+            nc_frame_1px( hdc, &rect,
+                          dark ? (active ? RGB(46, 46, 46) : RGB(38, 38, 38))
+                               : (active ? RGB(235, 235, 235) : RGB(242, 242, 242)), TRUE );
         }
         else
         {
-            nc_frame_1px( hdc, &rect, active ? RGB(112, 112, 112) : RGB(170, 170, 170), TRUE );
-            nc_frame_1px( hdc, &rect, RGB(255, 255, 255), TRUE );
+            nc_frame_1px( hdc, &rect,
+                          dark ? (active ? RGB(64, 64, 64) : RGB(52, 52, 52))
+                               : (active ? RGB(112, 112, 112) : RGB(170, 170, 170)), TRUE );
+            nc_frame_1px( hdc, &rect,
+                          dark ? (active ? RGB(31, 31, 31) : RGB(43, 43, 43))
+                               : RGB(255, 255, 255), TRUE );
         }
     }
 
-    draw_nc_frame( hdc, &rect, active, style, ex_style );
+    draw_nc_frame( hdc, &rect, active, style, ex_style, is_window_dark_mode( hwnd ) );
 
     if ((style & WS_CAPTION) == WS_CAPTION)
     {
@@ -2022,8 +2147,11 @@ static void nc_paint( HWND hwnd, HRGN clip )
 
     if (ex_style & WS_EX_CLIENTEDGE)
     {
-        nc_frame_1px( hdc, &rect, nc_is_gnome_style() ? RGB(196, 196, 200) : RGB(130, 135, 144), TRUE );
-        nc_frame_1px( hdc, &rect, RGB(255, 255, 255), TRUE );
+        BOOL dark = is_window_dark_mode( hwnd );
+        nc_frame_1px( hdc, &rect,
+                      nc_is_gnome_style() ? (dark ? RGB(66, 66, 70) : RGB(196, 196, 200))
+                                          : (dark ? RGB(64, 64, 64) : RGB(130, 135, 144)), TRUE );
+        nc_frame_1px( hdc, &rect, dark ? RGB(43, 43, 43) : RGB(255, 255, 255), TRUE );
     }
 
     /* Draw the scroll-bars */

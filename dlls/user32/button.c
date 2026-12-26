@@ -757,33 +757,36 @@ static void PB_Paint( HWND hwnd, HDC hDC, UINT action )
 
     {
         BOOL gnome = mui_is_gnome_style();
+        BOOL dark = mui_is_window_dark( hwnd );
+        const struct mui_theme_tokens *tok = mui_tokens_for( gnome, dark );
         float bw = 1.0f;
+        float rad = tok->radius_control > 0 ? (float)mui_scale( tok->radius_control, dpi ) : 0.0f;
         if (isDis)
         {
-            fillTop = fillBot = MUI_SURFACE_DISABLED;
-            borderCol = gnome ? RGB(222, 222, 222) : RGB(191, 191, 191);
-            txtCol = MUI_TEXT_DISABLED;
+            fillTop = fillBot = tok->surface_disabled;
+            borderCol = tok->border_subtle;
+            txtCol = tok->text_disabled;
         }
         else if (gnome)
         {
             if (pushedState)
-            { fillTop = fillBot = RGB(206, 206, 206); borderCol = RGB(184, 184, 184); txtCol = MUI_TEXT_PRIMARY; }
+            { fillTop = fillBot = tok->surface_pressed; borderCol = tok->border_default; txtCol = tok->text_primary; }
             else if (isDef || (state & BST_CHECKED))
-            { fillTop = fillBot = MUI_ACCENT; borderCol = RGB(42, 117, 211); txtCol = RGB(255, 255, 255); }
+            { fillTop = fillBot = tok->accent; borderCol = tok->accent_pressed; txtCol = RGB(255, 255, 255); }
             else
-            { fillTop = fillBot = MUI_BTN_FACE; borderCol = (state & BST_FOCUS) ? MUI_ACCENT : MUI_BTN_BORDER; txtCol = MUI_TEXT_PRIMARY; }
+            { fillTop = fillBot = tok->btn_face; borderCol = (state & BST_FOCUS) ? tok->accent : tok->btn_border; txtCol = tok->text_primary; }
         }
         else
         {
             if (pushedState)
-            { fillTop = fillBot = RGB(204, 228, 247); borderCol = RGB(0, 84, 153); txtCol = MUI_TEXT_PRIMARY; }
+            { fillTop = fillBot = dark ? tok->surface_pressed : RGB(204, 228, 247); borderCol = dark ? tok->accent_light : RGB(0, 84, 153); txtCol = tok->text_primary; }
             else if (isDef || (state & BST_CHECKED))
-            { fillTop = fillBot = RGB(225, 225, 225); borderCol = MUI_ACCENT; bw = 2.0f; txtCol = MUI_TEXT_PRIMARY; }
+            { fillTop = fillBot = tok->btn_face; borderCol = tok->accent; bw = 2.0f; txtCol = tok->text_primary; }
             else
-            { fillTop = fillBot = RGB(225, 225, 225); borderCol = (state & BST_FOCUS) ? MUI_ACCENT : RGB(173, 173, 173); txtCol = MUI_TEXT_PRIMARY; }
+            { fillTop = fillBot = tok->btn_face; borderCol = (state & BST_FOCUS) ? tok->accent : tok->btn_border; txtCol = tok->text_primary; }
         }
 
-        mui_draw_round_rect( hDC, &rc, mui_ctrl_radius(dpi), fillTop, fillBot, 1.0f,
+        mui_draw_round_rect( hDC, &rc, rad, fillTop, fillBot, 1.0f,
                              borderCol, bw, 1.0f );
     }
 
@@ -888,6 +891,8 @@ static void CB_Paint( HWND hwnd, HDC hDC, UINT action )
         MUI_CANVAS cv;
         int bw = rbox.right - rbox.left, bh = rbox.bottom - rbox.top;
         BOOL gnome   = mui_is_gnome_style();
+        BOOL dark    = mui_is_window_dark( hwnd );
+        const struct mui_theme_tokens *tok = mui_tokens_for( gnome, dark );
         BOOL is_radio = (get_button_type(style) == BS_RADIOBUTTON) || (get_button_type(style) == BS_AUTORADIOBUTTON);
         BOOL checked = (state & BST_CHECKED) != 0;
         BOOL mixed   = (state & BST_INDETERMINATE) != 0;
@@ -896,12 +901,12 @@ static void CB_Paint( HWND hwnd, HDC hDC, UINT action )
 
         if (!is_radio && !gnome)
         {
-            COLORREF fill = dis ? RGB(234, 234, 234) : (pressed ? RGB(204, 228, 247) : RGB(255, 255, 255));
-            COLORREF brd  = dis ? RGB(188, 188, 188) : ((state & BST_FOCUS) ? MUI_ACCENT : RGB(51, 51, 51));
+            COLORREF fill = dis ? tok->surface_disabled : (pressed ? tok->surface_pressed : tok->surface_card);
+            COLORREF brd  = dis ? tok->border_subtle : ((state & BST_FOCUS) ? tok->accent : tok->border_input);
             mui_draw_round_rect(hDC, &rbox, 0.0f, fill, fill, 1.0f, brd, 1.0f, 1.0f);
             if (checked && mui_canvas_begin(hDC, &cv, bw, bh))
             {
-                COLORREF fg = dis ? RGB(131, 131, 131) : RGB(17, 17, 17);
+                COLORREF fg = dis ? tok->text_disabled : tok->text_primary;
                 float sw = max(1.45f, (float)min(bw, bh) * 0.115f);
                 mui_canvas_line(&cv, bw * 0.22f, bh * 0.52f, bw * 0.42f, bh * 0.72f, sw, fg, 1.0f);
                 mui_canvas_line(&cv, bw * 0.42f, bh * 0.72f, bw * 0.78f, bh * 0.28f, sw, fg, 1.0f);
@@ -911,7 +916,7 @@ static void CB_Paint( HWND hwnd, HDC hDC, UINT action )
             {
                 RECT inner = rbox;
                 int ins = max(3, min(bw, bh) / 4);
-                HBRUSH br = CreateSolidBrush(dis ? RGB(160, 160, 160) : MUI_ACCENT);
+                HBRUSH br = CreateSolidBrush(dis ? tok->text_disabled : tok->accent);
                 InflateRect(&inner, -ins, -ins);
                 FillRect(hDC, &inner, br);
                 DeleteObject(br);
@@ -924,27 +929,27 @@ static void CB_Paint( HWND hwnd, HDC hDC, UINT action )
                 float s = (float)min(bw, bh);
                 if (!gnome)
                 {
-                    COLORREF fill = dis ? RGB(234, 234, 234) : (pressed ? RGB(204, 228, 247) : RGB(255, 255, 255));
-                    COLORREF brd  = dis ? RGB(188, 188, 188) : ((state & BST_FOCUS) ? MUI_ACCENT : RGB(51, 51, 51));
+                    COLORREF fill = dis ? tok->surface_disabled : (pressed ? tok->surface_pressed : tok->surface_card);
+                    COLORREF brd  = dis ? tok->border_subtle : ((state & BST_FOCUS) ? tok->accent : tok->border_input);
                     mui_canvas_circle(&cv, 0.5f * bw, 0.5f * bh, s * 0.46f, fill, fill, 1.0f, brd, 1.15f, 1.0f);
                     if (checked)
                     {
-                        COLORREF dot = dis ? RGB(131, 131, 131) : RGB(17, 17, 17);
+                        COLORREF dot = dis ? tok->text_disabled : tok->text_primary;
                         mui_canvas_circle(&cv, 0.5f * bw, 0.5f * bh, s * 0.23f, dot, dot, 1.0f, 0, 0.0f, 0.0f);
                     }
                 }
                 else if (checked)
                 {
-                    COLORREF col = dis ? RGB(196, 196, 196) : (pressed ? MUI_ACCENT_PRESSED : MUI_ACCENT);
+                    COLORREF col = dis ? tok->border_default : (pressed ? tok->accent_pressed : tok->accent);
                     mui_canvas_circle(&cv, 0.5f * bw, 0.5f * bh, s * 0.46f, col, col, 1.0f, 0, 0.0f, 0.0f);
                     mui_canvas_circle(&cv, 0.5f * bw, 0.5f * bh, s * 0.20f, RGB(255,255,255), RGB(255,255,255), 1.0f, 0, 0.0f, 0.0f);
                 }
                 else
                 {
-                    COLORREF brd = dis ? MUI_BORDER_SUBTLE : ((state & BST_FOCUS) ? MUI_ACCENT : RGB(174, 174, 178));
+                    COLORREF brd = dis ? tok->border_subtle : ((state & BST_FOCUS) ? tok->accent : tok->border_input);
                     mui_canvas_circle(&cv, 0.5f * bw, 0.5f * bh, s * 0.46f,
-                                      dis ? MUI_SURFACE_DISABLED : MUI_SURFACE_CARD,
-                                      dis ? MUI_SURFACE_DISABLED : MUI_SURFACE_CARD, 1.0f, brd, 1.15f, 1.0f);
+                                      dis ? tok->surface_disabled : tok->surface_card,
+                                      dis ? tok->surface_disabled : tok->surface_card, 1.0f, brd, 1.15f, 1.0f);
                 }
             }
             else
@@ -952,13 +957,13 @@ static void CB_Paint( HWND hwnd, HDC hDC, UINT action )
                 COLORREF fc, bc;
                 if (checked || mixed)
                 {
-                    fc = dis ? RGB(196, 196, 196) : (pressed ? MUI_ACCENT_PRESSED : MUI_ACCENT);
+                    fc = dis ? tok->border_default : (pressed ? tok->accent_pressed : tok->accent);
                     bc = fc;
                 }
                 else
                 {
-                    fc = dis ? MUI_SURFACE_DISABLED : MUI_SURFACE_CARD;
-                    bc = dis ? MUI_BORDER_SUBTLE : ((state & BST_FOCUS) ? MUI_ACCENT : RGB(174, 174, 178));
+                    fc = dis ? tok->surface_disabled : tok->surface_card;
+                    bc = dis ? tok->border_subtle : ((state & BST_FOCUS) ? tok->accent : tok->border_input);
                 }
                 mui_canvas_round_rect_grad(&cv, 0.0f, 0.0f, (float)bw, (float)bh,
                                            (float)min(bw, bh) * 0.22f, fc, fc, 1.0f, bc, 1.1f, 1.0f);
@@ -1037,10 +1042,14 @@ static void GB_Paint( HWND hwnd, HDC hDC, UINT action )
 
     GetTextMetricsW (hDC, &tm);
     rcFrame.top += (tm.tmHeight / 2) - 1;
-    (void)style;
-    mui_draw_round_rect( hDC, &rcFrame, mui_card_radius(GetDpiForWindow(hwnd)),
-                         MUI_SURFACE_CARD, MUI_SURFACE_CARD, 0.0f,
-                         MUI_BORDER_SUBTLE, 1.0f, 1.0f );
+    {
+        const struct mui_theme_tokens *tok = mui_tokens_for( mui_is_gnome_style(), mui_is_window_dark( hwnd ) );
+        float card_rad = tok->radius_card > 0 ? (float)mui_scale( tok->radius_card, GetDpiForWindow(hwnd) ) : 0.0f;
+        (void)style;
+        mui_draw_round_rect( hDC, &rcFrame, card_rad,
+                             tok->surface_card, tok->surface_card, 0.0f,
+                             tok->border_subtle, 1.0f, 1.0f );
+    }
 
     InflateRect(&rc, -7, 1);
     dtFlags = BUTTON_CalcLabelRect(hwnd, hDC, &rc);

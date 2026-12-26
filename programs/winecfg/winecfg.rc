@@ -324,7 +324,7 @@ BEGIN
     GROUPBOX        "Appearance", IDC_STATIC, 8, 4, 332, 102
     LTEXT           "&UI style:", IDC_STATIC, 18, 22, 48, 12
     COMBOBOX        IDC_UI_STYLE_COMBO, 68, 19, 118, 72, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    LTEXT           "&WinRT theme:", IDC_STATIC, 192, 22, 64, 12
+    LTEXT           "&Color mode:", IDC_STATIC, 192, 22, 64, 12
     COMBOBOX        IDC_THEME_APPCOMBO, 258, 19, 72, 72, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
 
     LTEXT           "&Theme:", IDC_STATIC, 18, 43, 48, 12
