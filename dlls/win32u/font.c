@@ -3778,6 +3778,13 @@ static DWORD get_glyph_outline( struct gdi_font *font, UINT glyph, UINT format,
     else
     {
         index = get_glyph_index_linked( &font, glyph );
+        if (!index && (glyph == '\r' || glyph == '\n'))
+        {
+            memset( &gm, 0, sizeof(gm) );
+            memset( &abc, 0, sizeof(abc) );
+            ret = 0;
+            goto done;
+        }
         if (tategaki)
         {
             UINT orig = index;

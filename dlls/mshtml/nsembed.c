@@ -564,6 +564,83 @@ static BOOL init_xpcom(const PRUnichar *gre_path)
     return TRUE;
 }
 
+static SIZE_T WINAPI gecko_VirtualQuery(LPCVOID addr, PMEMORY_BASIC_INFORMATION mbi, SIZE_T len)
+{
+    static const SIZE_T max_gecko_stack = 32 * 1024 * 1024;
+    SIZE_T ret = VirtualQuery(addr, mbi, len);
+
+    if (ret && mbi && len >= sizeof(*mbi))
+    {
+        const NT_TIB *tib = (const NT_TIB *)NtCurrentTeb();
+        const BYTE *stack_base = (const BYTE *)tib->StackBase;
+        const BYTE *stack_limit = (const BYTE *)tib->StackLimit;
+
+        if ((const BYTE *)addr >= stack_limit && (const BYTE *)addr < stack_base &&
+            (const BYTE *)mbi->AllocationBase < stack_base &&
+            (SIZE_T)(stack_base - (const BYTE *)mbi->AllocationBase) > max_gecko_stack &&
+            (SIZE_T)(stack_base - (const BYTE *)addr) < max_gecko_stack)
+        {
+            const BYTE *clamped_base = stack_base - max_gecko_stack;
+            if ((const BYTE *)mbi->BaseAddress < clamped_base)
+            {
+                SIZE_T diff = clamped_base - (const BYTE *)mbi->BaseAddress;
+                mbi->BaseAddress = (void *)clamped_base;
+                if (mbi->RegionSize > diff)
+                    mbi->RegionSize -= diff;
+            }
+            mbi->AllocationBase = (void *)clamped_base;
+        }
+    }
+    return ret;
+}
+
+static void patch_xul_virtual_query(HMODULE xul)
+{
+    BYTE *base = (BYTE *)xul;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
+    IMAGE_NT_HEADERS *nt;
+    IMAGE_DATA_DIRECTORY *dir;
+    IMAGE_IMPORT_DESCRIPTOR *imp;
+
+    if (!dos || dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+
+    dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir->VirtualAddress || !dir->Size) return;
+
+    for (imp = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir->VirtualAddress); imp->Name; imp++)
+    {
+        const char *dll_name = (const char *)(base + imp->Name);
+        IMAGE_THUNK_DATA *orig, *iat;
+
+        if (_stricmp(dll_name, "kernel32.dll") &&
+            _stricmp(dll_name, "kernelbase.dll") &&
+            _strnicmp(dll_name, "api-ms-win-core-memory-", 23))
+            continue;
+
+        orig = (IMAGE_THUNK_DATA *)(base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+        iat = (IMAGE_THUNK_DATA *)(base + imp->FirstThunk);
+        for (; orig->u1.AddressOfData && iat->u1.Function; orig++, iat++)
+        {
+            IMAGE_IMPORT_BY_NAME *ibn;
+            DWORD old_prot;
+
+            if (IMAGE_SNAP_BY_ORDINAL(orig->u1.Ordinal)) continue;
+            ibn = (IMAGE_IMPORT_BY_NAME *)(base + orig->u1.AddressOfData);
+            if (strcmp((const char *)ibn->Name, "VirtualQuery")) continue;
+
+            if (VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), PAGE_READWRITE, &old_prot))
+            {
+                iat->u1.Function = (ULONG_PTR)gecko_VirtualQuery;
+                VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), old_prot, &old_prot);
+                TRACE("Patched xul.dll VirtualQuery IAT for >32MB stack compatibility\n");
+            }
+            return;
+        }
+    }
+}
+
 static BOOL load_xul(WCHAR *gecko_path)
 {
     size_t len;
@@ -580,6 +657,8 @@ static BOOL load_xul(WCHAR *gecko_path)
         WARN("Could not load XUL: %ld\n", GetLastError());
         return FALSE;
     }
+
+    patch_xul_virtual_query(xul_handle);
 
 #define NS_DLSYM(func) \
     func = (void *)GetProcAddress(xul_handle, #func); \

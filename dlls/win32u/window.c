@@ -2341,12 +2341,23 @@ static HICON get_icon_info( HICON icon, ICONINFO *ii )
 
 HICON get_window_icon_info( HWND hwnd, UINT type, HICON icon, ICONINFO *ret )
 {
+    HWND owner = hwnd;
+    int depth;
+
     if ((icon = get_icon_info( icon, ret ))) return icon;
     if ((icon = get_icon_info( (HICON)send_message( hwnd, WM_GETICON, type, 0 ), ret ))) return icon;
     if ((icon = get_icon_info( (HICON)get_class_long_ptr( hwnd, GCLP_HICON, FALSE ), ret ))) return icon;
+    for (depth = 0; depth < 8; depth++)
+    {
+        owner = get_window_relative( owner, GW_OWNER );
+        if (!owner) break;
+        if ((icon = get_icon_info( (HICON)send_message( owner, WM_GETICON, type, 0 ), ret ))) return icon;
+        if ((icon = get_icon_info( (HICON)get_class_long_ptr( owner, GCLP_HICONSM, FALSE ), ret ))) return icon;
+        if ((icon = get_icon_info( (HICON)get_class_long_ptr( owner, GCLP_HICON, FALSE ), ret ))) return icon;
+    }
     if (type == ICON_BIG)
     {
-        icon = LoadImageW( 0, (const WCHAR *)IDI_WINLOGO, IMAGE_ICON, 0, 0, LR_SHARED | LR_DEFAULTSIZE );
+        icon = LoadImageW( 0, (const WCHAR *)IDI_APPLICATION, IMAGE_ICON, 0, 0, LR_SHARED | LR_DEFAULTSIZE );
         return get_icon_info( icon, ret );
     }
     return NULL;

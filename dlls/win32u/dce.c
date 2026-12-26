@@ -45,6 +45,7 @@ struct dce
     UINT        flags;
     LONG        count;         /* usage count; 0 or 1 for cache DCEs, always 1 for window DCEs,
                                   always >= 1 for class DCEs */
+    struct window_surface *remote_surface;
 };
 
 static struct list dce_list = LIST_INIT(dce_list);
@@ -142,6 +143,181 @@ static void create_offscreen_window_surface( HWND hwnd, const RECT *surface_rect
     *window_surface = window_surface_create( &offscreen_window_surface_funcs, hwnd, surface_rect, info, 0 );
 
     if (previous) window_surface_release( previous );
+}
+
+/*******************************************************************
+ * Cross-process remote window surface (for drivers without pPutImage).
+ */
+
+#define REMOTE_BLIT_MAGIC 0x52424c54
+
+struct remote_blit_header
+{
+    UINT32 magic;
+    INT    dst_x;
+    INT    dst_y;
+    INT    width;
+    INT    height;
+};
+
+struct remote_surface
+{
+    struct window_surface header;
+    HWND top_win;
+};
+
+static struct remote_surface *get_remote_surface( struct window_surface *window_surface )
+{
+    return CONTAINING_RECORD( window_surface, struct remote_surface, header );
+}
+
+static void format_remote_blit_name( WCHAR *buf, DWORD pid, DWORD seq )
+{
+    static const WCHAR prefix[] =
+    {
+        '\\','B','a','s','e','N','a','m','e','d','O','b','j','e','c','t','s','\\',
+        '_','_','w','i','n','e','_','r','b','l','i','t','_',0
+    };
+    static const WCHAR hex[] =
+    {
+        '0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'
+    };
+    int i, pos = 0;
+
+    while (prefix[pos]) { buf[pos] = prefix[pos]; pos++; }
+    for (i = 7; i >= 0; i--) buf[pos++] = hex[(pid >> (i * 4)) & 0xf];
+    buf[pos++] = '_';
+    for (i = 7; i >= 0; i--) buf[pos++] = hex[(seq >> (i * 4)) & 0xf];
+    buf[pos] = 0;
+}
+
+static void remote_surface_set_clip( struct window_surface *window_surface, const RECT *rects, UINT count )
+{
+}
+
+static BOOL remote_surface_flush( struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
+                                  const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
+                                  const BITMAPINFO *shape_info, const void *shape_bits )
+{
+    struct remote_surface *remote = get_remote_surface( window_surface );
+    static LONG remote_blit_seq;
+    int src_w, src_h, sx0, sy0, sx1, sy1, w, h, y, dst_x, dst_y;
+    WCHAR name_buf[64];
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attr;
+    LARGE_INTEGER sec_size;
+    HANDLE section = 0;
+    void *view = NULL;
+    SIZE_T view_size = 0;
+    struct remote_blit_header *hdr;
+    DWORD pid, seq;
+    NTSTATUS status;
+
+    if (!color_bits || color_info->bmiHeader.biBitCount != 32) return TRUE;
+    src_w = color_info->bmiHeader.biWidth;
+    src_h = abs( color_info->bmiHeader.biHeight );
+    if (src_w <= 0 || src_h <= 0) return TRUE;
+
+    sx0 = max( 0, dirty->left );
+    sy0 = max( 0, dirty->top );
+    sx1 = min( src_w, dirty->right );
+    sy1 = min( src_h, dirty->bottom );
+    w = sx1 - sx0;
+    h = sy1 - sy0;
+    if (w <= 0 || h <= 0) return TRUE;
+
+    dst_x = rect->left + sx0;
+    dst_y = rect->top + sy0;
+
+    pid = HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess );
+    seq = (DWORD)InterlockedIncrement( &remote_blit_seq );
+    format_remote_blit_name( name_buf, pid, seq );
+    RtlInitUnicodeString( &name, name_buf );
+    InitializeObjectAttributes( &attr, &name, 0, NULL, NULL );
+
+    sec_size.QuadPart = (LONGLONG)sizeof(*hdr) + (LONGLONG)w * (LONGLONG)h * 4;
+    if ((status = NtCreateSection( &section, SECTION_ALL_ACCESS, &attr, &sec_size,
+                                   PAGE_READWRITE, SEC_COMMIT, 0 )))
+    {
+        WARN( "Failed to create remote blit section %s: %#x\n", debugstr_w( name_buf ), status );
+        return TRUE;
+    }
+
+    if ((status = NtMapViewOfSection( section, GetCurrentProcess(), &view, 0, 0, NULL,
+                                      &view_size, ViewUnmap, 0, PAGE_READWRITE )))
+    {
+        WARN( "Failed to map remote blit section: %#x\n", status );
+        NtClose( section );
+        return TRUE;
+    }
+
+    hdr = view;
+    hdr->magic  = REMOTE_BLIT_MAGIC;
+    hdr->dst_x  = dst_x;
+    hdr->dst_y  = dst_y;
+    hdr->width  = w;
+    hdr->height = h;
+
+    {
+        DWORD *dst_pixels = (DWORD *)(hdr + 1);
+        const DWORD *src_pixels = color_bits;
+        BOOL top_down = (color_info->bmiHeader.biHeight < 0);
+
+        for (y = 0; y < h; y++)
+        {
+            int src_y = top_down ? (sy0 + y) : (src_h - 1 - (sy0 + y));
+            memcpy( dst_pixels + (SIZE_T)y * w,
+                    src_pixels + (SIZE_T)src_y * src_w + sx0,
+                    (SIZE_T)w * 4 );
+        }
+    }
+
+    NtUnmapViewOfSection( GetCurrentProcess(), view );
+
+    send_message_timeout( remote->top_win, WM_WINE_REMOTE_BLIT, (WPARAM)pid, (LPARAM)seq,
+                          SMTO_ABORTIFHUNG, 200, FALSE );
+
+    NtClose( section );
+    return TRUE;
+}
+
+static void remote_surface_destroy( struct window_surface *window_surface )
+{
+}
+
+static const struct window_surface_funcs remote_surface_funcs =
+{
+    .size = sizeof(struct remote_surface),
+    .set_clip = remote_surface_set_clip,
+    .flush = remote_surface_flush,
+    .destroy = remote_surface_destroy
+};
+
+static struct window_surface *remote_surface_create( HWND top_win, const RECT *surface_rect )
+{
+    char buffer[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
+    BITMAPINFO *info = (BITMAPINFO *)buffer;
+    struct window_surface *window_surface;
+    struct remote_surface *remote;
+    int width = surface_rect->right - surface_rect->left;
+    int height = surface_rect->bottom - surface_rect->top;
+
+    memset( info, 0, sizeof(*info) );
+    info->bmiHeader.biSize        = sizeof(info->bmiHeader);
+    info->bmiHeader.biWidth       = width;
+    info->bmiHeader.biHeight      = -height; /* top-down */
+    info->bmiHeader.biPlanes      = 1;
+    info->bmiHeader.biBitCount    = 32;
+    info->bmiHeader.biSizeImage   = get_dib_image_size( info );
+    info->bmiHeader.biCompression = BI_RGB;
+
+    if ((window_surface = window_surface_create( &remote_surface_funcs, top_win, surface_rect, info, 0 )))
+    {
+        remote = get_remote_surface( window_surface );
+        remote->top_win = top_win;
+    }
+
+    return window_surface;
 }
 
 struct scaled_surface
@@ -553,6 +729,100 @@ static void *window_surface_get_color( struct window_surface *surface, BITMAPINF
     return gdi_bits.ptr;
 }
 
+LRESULT flush_remote_window_surface( HWND hwnd, WPARAM wparam, LPARAM lparam )
+{
+    DWORD pid = (DWORD)wparam, seq = (DWORD)lparam;
+    char color_buf[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
+    BITMAPINFO *color_info = (BITMAPINFO *)color_buf;
+    struct remote_blit_header *hdr;
+    struct window_surface *surface = NULL;
+    WCHAR name_buf[64];
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attr;
+    HANDLE section = 0;
+    void *view = NULL;
+    SIZE_T view_size = 0;
+    WND *win;
+    LRESULT ret = 0;
+
+    format_remote_blit_name( name_buf, pid, seq );
+    RtlInitUnicodeString( &name, name_buf );
+    InitializeObjectAttributes( &attr, &name, 0, NULL, NULL );
+
+    if (NtOpenSection( &section, SECTION_MAP_READ, &attr )) return 0;
+    if (NtMapViewOfSection( section, GetCurrentProcess(), &view, 0, 0, NULL,
+                            &view_size, ViewUnmap, 0, PAGE_READONLY ))
+    {
+        NtClose( section );
+        return 0;
+    }
+
+    hdr = view;
+    if (view_size < sizeof(*hdr) || hdr->magic != REMOTE_BLIT_MAGIC ||
+        hdr->width <= 0 || hdr->height <= 0 ||
+        (SIZE_T)hdr->width * (SIZE_T)hdr->height * 4 > view_size - sizeof(*hdr))
+        goto done;
+
+    win = get_win_ptr( hwnd );
+    if (!win || win == WND_DESKTOP || win == WND_OTHER_PROCESS) goto done;
+    surface = win->surface;
+    if (!surface || surface == &dummy_surface)
+    {
+        release_win_ptr( win );
+        surface = NULL;
+        goto done;
+    }
+    window_surface_add_ref( surface );
+    release_win_ptr( win );
+
+    window_surface_lock( surface );
+    {
+        void *color_bits = window_surface_get_color( surface, color_info );
+        if (color_bits && color_info->bmiHeader.biBitCount == 32)
+        {
+            int dst_w = color_info->bmiHeader.biWidth;
+            int dst_h = abs( color_info->bmiHeader.biHeight );
+            int ox = hdr->dst_x - surface->rect.left;
+            int oy = hdr->dst_y - surface->rect.top;
+            int x0 = max( 0, ox );
+            int y0 = max( 0, oy );
+            int x1 = min( dst_w, ox + hdr->width );
+            int y1 = min( dst_h, oy + hdr->height );
+
+            if (x0 < x1 && y0 < y1)
+            {
+                const DWORD *src_pixels = (const DWORD *)(hdr + 1);
+                DWORD *dst_pixels = color_bits;
+                BOOL top_down = (color_info->bmiHeader.biHeight < 0);
+                int src_x0 = x0 - ox;
+                int src_y0 = y0 - oy;
+                int copy_w = x1 - x0;
+                int row;
+                RECT clamped = { x0, y0, x1, y1 };
+
+                for (row = 0; row < y1 - y0; row++)
+                {
+                    int dst_y = top_down ? (y0 + row) : (dst_h - 1 - (y0 + row));
+                    memcpy( dst_pixels + (SIZE_T)dst_y * dst_w + x0,
+                            src_pixels + (SIZE_T)(src_y0 + row) * hdr->width + src_x0,
+                            (SIZE_T)copy_w * 4 );
+                }
+                add_bounds_rect( &surface->bounds, &clamped );
+                ret = 1;
+            }
+        }
+    }
+    window_surface_unlock( surface );
+
+    if (ret) window_surface_flush( surface );
+    window_surface_release( surface );
+
+done:
+    NtUnmapViewOfSection( GetCurrentProcess(), view );
+    NtClose( section );
+    return ret;
+}
+
 struct window_surface *window_surface_create( const struct window_surface_funcs *funcs, HWND hwnd,
                                               const RECT *rect, BITMAPINFO *info, HBITMAP bitmap )
 {
@@ -871,13 +1141,62 @@ static void update_visible_region( struct dce *dce )
     /* don't use a surface to paint the client area of OpenGL windows */
     if (!(paint_flags & SET_WINPOS_PIXEL_FORMAT && user_driver->dc_funcs.pPutImage) || (flags & DCX_WINDOW))
     {
+        if (dce->remote_surface) window_surface_flush( dce->remote_surface );
+
         win = get_win_ptr( top_win );
         if (win && win != WND_DESKTOP && win != WND_OTHER_PROCESS)
         {
+            if (dce->remote_surface)
+            {
+                register_window_surface( dce->remote_surface, NULL );
+                window_surface_release( dce->remote_surface );
+                dce->remote_surface = NULL;
+            }
             surface = win->surface;
             if (surface) window_surface_add_ref( surface );
             release_win_ptr( win );
         }
+        else if (win == WND_OTHER_PROCESS && !user_driver->dc_funcs.pPutImage)
+        {
+            RECT surface_rect = { 0, 0, top_rect.right - top_rect.left, top_rect.bottom - top_rect.top };
+            if (surface_rect.right > 0 && surface_rect.bottom > 0 &&
+                surface_rect.right <= 16384 && surface_rect.bottom <= 16384)
+            {
+                if (!dce->remote_surface ||
+                    get_remote_surface( dce->remote_surface )->top_win != top_win ||
+                    !EqualRect( &dce->remote_surface->rect, &surface_rect ))
+                {
+                    if (dce->remote_surface)
+                    {
+                        register_window_surface( dce->remote_surface, NULL );
+                        window_surface_release( dce->remote_surface );
+                        dce->remote_surface = NULL;
+                    }
+                    if ((dce->remote_surface = remote_surface_create( top_win, &surface_rect )))
+                        register_window_surface( NULL, dce->remote_surface );
+                }
+                if ((surface = dce->remote_surface)) window_surface_add_ref( surface );
+            }
+            else if (dce->remote_surface)
+            {
+                register_window_surface( dce->remote_surface, NULL );
+                window_surface_release( dce->remote_surface );
+                dce->remote_surface = NULL;
+            }
+        }
+        else if (dce->remote_surface)
+        {
+            register_window_surface( dce->remote_surface, NULL );
+            window_surface_release( dce->remote_surface );
+            dce->remote_surface = NULL;
+        }
+    }
+    else if (dce->remote_surface)
+    {
+        window_surface_flush( dce->remote_surface );
+        register_window_surface( dce->remote_surface, NULL );
+        window_surface_release( dce->remote_surface );
+        dce->remote_surface = NULL;
     }
 
     if (surface)
@@ -910,7 +1229,14 @@ static void release_dce( struct dce *dce )
 {
     if (!dce->hwnd) return;  /* already released */
 
+    if (dce->remote_surface) window_surface_flush( dce->remote_surface );
     set_visible_region( dce->hdc, 0, &dummy_surface.rect, &dummy_surface.rect, &dummy_surface, 0, no_dpi );
+    if (dce->remote_surface)
+    {
+        register_window_surface( dce->remote_surface, NULL );
+        window_surface_release( dce->remote_surface );
+        dce->remote_surface = NULL;
+    }
     user_driver->pReleaseDC( dce->hwnd, dce->hdc );
 
     if (dce->clip_rgn) NtGdiDeleteObjectApp( dce->clip_rgn );
@@ -939,6 +1265,7 @@ static void delete_clip_rgn( struct dce *dce )
  */
 BOOL delete_dce( struct dce *dce )
 {
+    struct window_surface *remote = NULL;
     BOOL ret = TRUE;
 
     TRACE( "hdc = %p\n", dce->hdc );
@@ -951,11 +1278,18 @@ BOOL delete_dce( struct dce *dce )
     }
     else
     {
+        remote = dce->remote_surface;
+        dce->remote_surface = NULL;
         list_remove( &dce->entry );
         if (dce->clip_rgn) NtGdiDeleteObjectApp( dce->clip_rgn );
         free( dce );
     }
     user_unlock();
+    if (remote)
+    {
+        register_window_surface( remote, NULL );
+        window_surface_release( remote );
+    }
     return ret;
 }
 
@@ -993,10 +1327,11 @@ static struct dce *alloc_dce(void)
         free( dce );
         return 0;
     }
-    dce->hwnd      = 0;
-    dce->clip_rgn  = 0;
-    dce->flags     = 0;
-    dce->count     = 1;
+    dce->hwnd           = 0;
+    dce->clip_rgn       = 0;
+    dce->flags          = 0;
+    dce->count          = 1;
+    dce->remote_surface = NULL;
 
     set_dc_dce( dce->hdc, dce );
     return dce;

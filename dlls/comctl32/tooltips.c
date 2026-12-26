@@ -123,7 +123,8 @@ typedef struct
 typedef struct
 {
     HWND     hwndSelf;
-    WCHAR      szTipText[INFOTIPSIZE];
+    WCHAR   *szTipText;
+    BOOL     bInGetTipText;
     BOOL     bActive;
     BOOL     bTrackActive;
     UINT     uNumTools;
@@ -157,6 +158,40 @@ typedef struct
 
 
 #define TOOLTIPS_GetInfoPtr(hWindow) ((TOOLTIPS_INFO *)GetWindowLongPtrW (hWindow, 0))
+
+static inline const WCHAR *TOOLTIPS_TipText(const TOOLTIPS_INFO *infoPtr)
+{
+    return infoPtr->szTipText ? infoPtr->szTipText : L"";
+}
+
+static void TOOLTIPS_SetTipText(WCHAR **dest, const WCHAR *src)
+{
+    Free(*dest);
+    *dest = NULL;
+    if (src && src[0])
+    {
+        SIZE_T len = lstrlenW(src) + 1;
+        *dest = Alloc(len * sizeof(WCHAR));
+        if (*dest)
+            memcpy(*dest, src, len * sizeof(WCHAR));
+    }
+}
+
+static void TOOLTIPS_SetTipTextA(WCHAR **dest, const char *src)
+{
+    Free(*dest);
+    *dest = NULL;
+    if (src && src[0])
+    {
+        int len = MultiByteToWideChar(CP_ACP, 0, src, -1, NULL, 0);
+        if (len > 0)
+        {
+            *dest = Alloc(len * sizeof(WCHAR));
+            if (*dest)
+                MultiByteToWideChar(CP_ACP, 0, src, -1, *dest, len);
+        }
+    }
+}
 
 /* offsets from window edge to start of text */
 #define NORMAL_TEXT_MARGIN 2
@@ -334,7 +369,7 @@ TOOLTIPS_Refresh (const TOOLTIPS_INFO *infoPtr, HDC hdc)
     }
 
     /* draw text */
-    DrawTextW (hdc, infoPtr->szTipText, -1, &rc, uFlags);
+    DrawTextW (hdc, TOOLTIPS_TipText(infoPtr), -1, &rc, uFlags);
 
     /* Custom draw - Call PostPaint after drawing */
     if (cdmode & CDRF_NOTIFYPOSTPAINT) {
@@ -359,9 +394,12 @@ TOOLTIPS_Refresh (const TOOLTIPS_INFO *infoPtr, HDC hdc)
         DeleteObject(hRgn);
 }
 
-static void TOOLTIPS_GetDispInfoA(const TOOLTIPS_INFO *infoPtr, TTTOOL_INFO *toolPtr, WCHAR *buffer)
+static void TOOLTIPS_GetDispInfoA(const TOOLTIPS_INFO *infoPtr, TTTOOL_INFO *toolPtr, WCHAR **dest)
 {
     NMTTDISPINFOA ttnmdi;
+    WCHAR res_buf[INFOTIPSIZE];
+
+    TOOLTIPS_SetTipText(dest, NULL);
 
     /* fill NMHDR struct */
     ZeroMemory (&ttnmdi, sizeof(NMTTDISPINFOA));
@@ -376,48 +414,55 @@ static void TOOLTIPS_GetDispInfoA(const TOOLTIPS_INFO *infoPtr, TTTOOL_INFO *too
     SendMessageW(toolPtr->hwnd, WM_NOTIFY, toolPtr->uId, (LPARAM)&ttnmdi);
 
     if (IS_INTRESOURCE(ttnmdi.lpszText)) {
+        res_buf[0] = '\0';
         LoadStringW(ttnmdi.hinst, LOWORD(ttnmdi.lpszText),
-               buffer, INFOTIPSIZE);
+               res_buf, INFOTIPSIZE);
+        TOOLTIPS_SetTipText(dest, res_buf);
         if (ttnmdi.uFlags & TTF_DI_SETITEM) {
             toolPtr->hinst = ttnmdi.hinst;
             toolPtr->lpszText = (LPWSTR)ttnmdi.lpszText;
         }
     }
     else if (ttnmdi.lpszText == 0) {
-        buffer[0] = '\0';
+        TOOLTIPS_SetTipText(dest, NULL);
     }
     else if (ttnmdi.lpszText != LPSTR_TEXTCALLBACKA) {
-        Str_GetPtrAtoW(ttnmdi.lpszText, buffer, INFOTIPSIZE);
+        TOOLTIPS_SetTipTextA(dest, ttnmdi.lpszText);
         if (ttnmdi.uFlags & TTF_DI_SETITEM) {
             toolPtr->hinst = 0;
             toolPtr->lpszText = NULL;
-            Str_SetPtrW(&toolPtr->lpszText, buffer);
+            Str_SetPtrW(&toolPtr->lpszText, *dest ? *dest : L"");
         }
     }
     else {
         ERR("recursive text callback\n");
-        buffer[0] = '\0';
+        TOOLTIPS_SetTipText(dest, NULL);
     }
 
     /* no text available - try calling parent instead as per native */
     /* FIXME: Unsure if SETITEM should save the value or not        */
-    if (buffer[0] == 0x00) {
+    if (!*dest || !(*dest)[0]) {
 
         SendMessageW(GetParent(toolPtr->hwnd), WM_NOTIFY, toolPtr->uId, (LPARAM)&ttnmdi);
 
         if (IS_INTRESOURCE(ttnmdi.lpszText)) {
+            res_buf[0] = '\0';
             LoadStringW(ttnmdi.hinst, LOWORD(ttnmdi.lpszText),
-                   buffer, INFOTIPSIZE);
+                   res_buf, INFOTIPSIZE);
+            TOOLTIPS_SetTipText(dest, res_buf);
         } else if (ttnmdi.lpszText &&
                    ttnmdi.lpszText != LPSTR_TEXTCALLBACKA) {
-            Str_GetPtrAtoW(ttnmdi.lpszText, buffer, INFOTIPSIZE);
+            TOOLTIPS_SetTipTextA(dest, ttnmdi.lpszText);
         }
     }
 }
 
-static void TOOLTIPS_GetDispInfoW(const TOOLTIPS_INFO *infoPtr, TTTOOL_INFO *toolPtr, WCHAR *buffer)
+static void TOOLTIPS_GetDispInfoW(const TOOLTIPS_INFO *infoPtr, TTTOOL_INFO *toolPtr, WCHAR **dest)
 {
     NMTTDISPINFOW ttnmdi;
+    WCHAR res_buf[INFOTIPSIZE];
+
+    TOOLTIPS_SetTipText(dest, NULL);
 
     /* fill NMHDR struct */
     ZeroMemory (&ttnmdi, sizeof(NMTTDISPINFOW));
@@ -432,82 +477,109 @@ static void TOOLTIPS_GetDispInfoW(const TOOLTIPS_INFO *infoPtr, TTTOOL_INFO *too
     SendMessageW(toolPtr->hwnd, WM_NOTIFY, toolPtr->uId, (LPARAM)&ttnmdi);
 
     if (IS_INTRESOURCE(ttnmdi.lpszText)) {
+        res_buf[0] = '\0';
         LoadStringW(ttnmdi.hinst, LOWORD(ttnmdi.lpszText),
-               buffer, INFOTIPSIZE);
+               res_buf, INFOTIPSIZE);
+        TOOLTIPS_SetTipText(dest, res_buf);
         if (ttnmdi.uFlags & TTF_DI_SETITEM) {
             toolPtr->hinst = ttnmdi.hinst;
             toolPtr->lpszText = ttnmdi.lpszText;
         }
     }
     else if (ttnmdi.lpszText == 0) {
-        buffer[0] = '\0';
+        TOOLTIPS_SetTipText(dest, NULL);
     }
     else if (ttnmdi.lpszText != LPSTR_TEXTCALLBACKW) {
-        Str_GetPtrW(ttnmdi.lpszText, buffer, INFOTIPSIZE);
+        TOOLTIPS_SetTipText(dest, ttnmdi.lpszText);
         if (ttnmdi.uFlags & TTF_DI_SETITEM) {
             toolPtr->hinst = 0;
             toolPtr->lpszText = NULL;
-            Str_SetPtrW(&toolPtr->lpszText, buffer);
+            Str_SetPtrW(&toolPtr->lpszText, *dest ? *dest : L"");
         }
     }
     else {
         ERR("recursive text callback\n");
-        buffer[0] = '\0';
+        TOOLTIPS_SetTipText(dest, NULL);
     }
 
     /* no text available - try calling parent instead as per native */
     /* FIXME: Unsure if SETITEM should save the value or not        */
-    if (buffer[0] == 0x00) {
+    if (!*dest || !(*dest)[0]) {
 
         SendMessageW(GetParent(toolPtr->hwnd), WM_NOTIFY, toolPtr->uId, (LPARAM)&ttnmdi);
 
         if (IS_INTRESOURCE(ttnmdi.lpszText)) {
+            res_buf[0] = '\0';
             LoadStringW(ttnmdi.hinst, LOWORD(ttnmdi.lpszText),
-                   buffer, INFOTIPSIZE);
+                   res_buf, INFOTIPSIZE);
+            TOOLTIPS_SetTipText(dest, res_buf);
         } else if (ttnmdi.lpszText &&
                    ttnmdi.lpszText != LPSTR_TEXTCALLBACKW) {
-            Str_GetPtrW(ttnmdi.lpszText, buffer, INFOTIPSIZE);
+            TOOLTIPS_SetTipText(dest, ttnmdi.lpszText);
         }
     }
 
 }
 
 static void
-TOOLTIPS_GetTipText (const TOOLTIPS_INFO *infoPtr, INT nTool, WCHAR *buffer)
+TOOLTIPS_GetTipText (const TOOLTIPS_INFO *infoPtr, INT nTool, WCHAR **dest)
 {
     TTTOOL_INFO *toolPtr = &infoPtr->tools[nTool];
+    WCHAR res_buf[INFOTIPSIZE];
 
     if (IS_INTRESOURCE(toolPtr->lpszText)) {
 	/* load a resource */
 	TRACE("load res string %p %x\n",
 	       toolPtr->hinst, LOWORD(toolPtr->lpszText));
-	if (!LoadStringW (toolPtr->hinst, LOWORD(toolPtr->lpszText), buffer, INFOTIPSIZE))
-	    buffer[0] = '\0';
+	res_buf[0] = '\0';
+	if (!LoadStringW (toolPtr->hinst, LOWORD(toolPtr->lpszText), res_buf, INFOTIPSIZE))
+	    res_buf[0] = '\0';
+	TOOLTIPS_SetTipText(dest, res_buf);
     }
     else if (toolPtr->lpszText) {
 	if (toolPtr->lpszText == LPSTR_TEXTCALLBACKW) {
 	    if (toolPtr->bNotifyUnicode)
-		TOOLTIPS_GetDispInfoW(infoPtr, toolPtr, buffer);
+		TOOLTIPS_GetDispInfoW(infoPtr, toolPtr, dest);
 	    else
-		TOOLTIPS_GetDispInfoA(infoPtr, toolPtr, buffer);
+		TOOLTIPS_GetDispInfoA(infoPtr, toolPtr, dest);
 	}
 	else {
 	    /* the item is a usual (unicode) text */
-	    lstrcpynW (buffer, toolPtr->lpszText, INFOTIPSIZE);
+	    TOOLTIPS_SetTipText(dest, toolPtr->lpszText);
 	}
     }
     else {
 	/* no text available */
-        buffer[0] = '\0';
+        TOOLTIPS_SetTipText(dest, NULL);
     }
 
-    if (!(GetWindowLongW(infoPtr->hwndSelf, GWL_STYLE) & TTS_NOPREFIX)) {
+    if (*dest && !(GetWindowLongW(infoPtr->hwndSelf, GWL_STYLE) & TTS_NOPREFIX)) {
         WCHAR *ptrW;
-        if ((ptrW = wcschr(buffer, '\t')))
+        if ((ptrW = wcschr(*dest, '\t')))
             *ptrW = 0;
     }
 
-    TRACE("%s\n", debugstr_w(buffer));
+    TRACE("%s\n", debugstr_w(*dest ? *dest : L""));
+}
+
+static void
+TOOLTIPS_RefreshCurrentTipText (TOOLTIPS_INFO *infoPtr)
+{
+    INT nTool = infoPtr->bTrackActive ? infoPtr->nTrackTool : infoPtr->nCurrentTool;
+
+    if (infoPtr->bInGetTipText)
+        return;
+
+    if (nTool >= 0 && nTool < infoPtr->uNumTools)
+    {
+        infoPtr->bInGetTipText = TRUE;
+        TOOLTIPS_GetTipText (infoPtr, nTool, &infoPtr->szTipText);
+        infoPtr->bInGetTipText = FALSE;
+    }
+    else
+    {
+        TOOLTIPS_SetTipText (&infoPtr->szTipText, NULL);
+    }
 }
 
 
@@ -527,7 +599,7 @@ TOOLTIPS_CalcTipSize (const TOOLTIPS_INFO *infoPtr, LPSIZE lpSize)
     }
     if (style & TTS_NOPREFIX)
 	uFlags |= DT_NOPREFIX;
-    TRACE("%s\n", debugstr_w(infoPtr->szTipText));
+    TRACE("%s\n", debugstr_w(TOOLTIPS_TipText(infoPtr)));
 
     hdc = GetDC (infoPtr->hwndSelf);
     if (infoPtr->pszTitle)
@@ -547,7 +619,7 @@ TOOLTIPS_CalcTipSize (const TOOLTIPS_INFO *infoPtr, LPSIZE lpSize)
         title.cx += (rcTitle.right - rcTitle.left);
     }
     hOldFont = SelectObject (hdc, infoPtr->hFont);
-    DrawTextW (hdc, infoPtr->szTipText, -1, &rc, uFlags);
+    DrawTextW (hdc, TOOLTIPS_TipText(infoPtr), -1, &rc, uFlags);
     SelectObject (hdc, hOldFont);
     ReleaseDC (infoPtr->hwndSelf, hdc);
 
@@ -607,9 +679,9 @@ TOOLTIPS_Show (TOOLTIPS_INFO *infoPtr, BOOL track_activate)
     if (!track_activate)
         infoPtr->nCurrentTool = infoPtr->nTool;
 
-    TOOLTIPS_GetTipText (infoPtr, nTool, infoPtr->szTipText);
+    TOOLTIPS_GetTipText (infoPtr, nTool, &infoPtr->szTipText);
 
-    if (infoPtr->szTipText[0] == '\0')
+    if (!TOOLTIPS_TipText(infoPtr)[0])
     {
         infoPtr->nCurrentTool = current;
         return;
@@ -618,7 +690,7 @@ TOOLTIPS_Show (TOOLTIPS_INFO *infoPtr, BOOL track_activate)
     toolPtr = &infoPtr->tools[nTool];
     TOOLTIPS_CalcTipSize (infoPtr, &size);
 
-    TRACE("Show tooltip %d, %s, size %ld x %ld\n", nTool, debugstr_w(infoPtr->szTipText),
+    TRACE("Show tooltip %d, %s, size %ld x %ld\n", nTool, debugstr_w(TOOLTIPS_TipText(infoPtr)),
         size.cx, size.cy);
 
     if (track_activate && (toolPtr->uFlags & TTF_TRACK))
@@ -1389,21 +1461,23 @@ TOOLTIPS_GetTextT (const TOOLTIPS_INFO *infoPtr, TTTOOLINFOW *ti, BOOL isW)
 	return 0;
 
     if (isW) {
-        ti->lpszText[0] = '\0';
-        TOOLTIPS_GetTipText(infoPtr, nTool, ti->lpszText);
+        WCHAR *text = NULL;
+        TOOLTIPS_GetTipText(infoPtr, nTool, &text);
+        lstrcpynW(ti->lpszText, text ? text : L"", INFOTIPSIZE);
+        Free(text);
     }
     else {
-        WCHAR buffer[INFOTIPSIZE];
+        WCHAR *text = NULL;
 
         /* NB this API is broken, there is no way for the app to determine
            what size buffer it requires nor a way to specify how long the
            one it supplies is.  According to the test result, it's up to
            80 bytes by the ANSI version. */
 
-        buffer[0] = '\0';
-        TOOLTIPS_GetTipText(infoPtr, nTool, buffer);
-        WideCharToMultiByte(CP_ACP, 0, buffer, -1, (LPSTR)ti->lpszText,
+        TOOLTIPS_GetTipText(infoPtr, nTool, &text);
+        WideCharToMultiByte(CP_ACP, 0, text ? text : L"", -1, (LPSTR)ti->lpszText,
                                                    MAX_TEXT_SIZE_A, NULL, NULL);
+        Free(text);
     }
 
     return 0;
@@ -1737,9 +1811,9 @@ TOOLTIPS_SetToolInfoT (TOOLTIPS_INFO *infoPtr, const TTTOOLINFOW *ti, BOOL isW)
 
     if (infoPtr->nCurrentTool == nTool)
     {
-        TOOLTIPS_GetTipText (infoPtr, infoPtr->nCurrentTool, infoPtr->szTipText);
+        TOOLTIPS_GetTipText (infoPtr, infoPtr->nCurrentTool, &infoPtr->szTipText);
 
-        if (infoPtr->szTipText[0] == 0)
+        if (!TOOLTIPS_TipText(infoPtr)[0])
             TOOLTIPS_Hide(infoPtr);
         else
             TOOLTIPS_Show (infoPtr, FALSE);
@@ -1888,6 +1962,7 @@ TOOLTIPS_Destroy (TOOLTIPS_INFO *infoPtr)
 
     /* free title string */
     Free (infoPtr->pszTitle);
+    Free (infoPtr->szTipText);
     /* free title icon if not a standard one */
     if (TOOLTIPS_GetTitleIconIndex(infoPtr->hTitleIcon) > TTI_ERROR)
         DeleteObject(infoPtr->hTitleIcon);
@@ -2012,9 +2087,10 @@ TOOLTIPS_SetFont (TOOLTIPS_INFO *infoPtr, HFONT hFont, BOOL redraw)
  * returns the length, in characters, of the tip text
  */
 static inline LRESULT
-TOOLTIPS_GetTextLength(const TOOLTIPS_INFO *infoPtr)
+TOOLTIPS_GetTextLength(TOOLTIPS_INFO *infoPtr)
 {
-    return lstrlenW(infoPtr->szTipText);
+    TOOLTIPS_RefreshCurrentTipText(infoPtr);
+    return lstrlenW(TOOLTIPS_TipText(infoPtr));
 }
 
 /******************************************************************
@@ -2029,15 +2105,18 @@ TOOLTIPS_GetTextLength(const TOOLTIPS_INFO *infoPtr)
  * returns the number of characters copied
  */
 static LRESULT
-TOOLTIPS_OnWMGetText (const TOOLTIPS_INFO *infoPtr, WPARAM size, LPWSTR pszText)
+TOOLTIPS_OnWMGetText (TOOLTIPS_INFO *infoPtr, WPARAM size, LPWSTR pszText)
 {
+    const WCHAR *text;
     LRESULT res;
 
     if(!size)
         return 0;
 
-    res = min(lstrlenW(infoPtr->szTipText)+1, size);
-    memcpy(pszText, infoPtr->szTipText, res*sizeof(WCHAR));
+    TOOLTIPS_RefreshCurrentTipText(infoPtr);
+    text = TOOLTIPS_TipText(infoPtr);
+    res = min(lstrlenW(text)+1, size);
+    memcpy(pszText, text, res*sizeof(WCHAR));
     pszText[res-1] = '\0';
     return res-1;
 }
