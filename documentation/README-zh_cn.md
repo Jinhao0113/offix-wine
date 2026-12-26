@@ -34,6 +34,30 @@
 
 完整模块清单与提交映射见 [CHANGES-OFFIX.md](CHANGES-OFFIX.md)。
 
+## 预编译版本（独立安装）
+
+面向 `x86_64` Linux 的 WoW64（`i386,x86_64`）精简可重定位预编译包通过 GitHub Actions 自动发布（基于 Ubuntu 24.04 构建，兼容 glibc >= 2.39 的现代发行版，如 Ubuntu 24.04+/26.04+、Debian 13+、Fedora 40+、Arch 等）：
+
+- 下载地址：<https://github.com/Jinhao0113/offix-wine/releases/latest>
+
+```bash
+# 校验完整性
+sha256sum -c SHA256SUMS.txt
+
+# 解压到任意目录（完全可重定位）
+mkdir -p ~/.local/opt
+tar -xJf offix-wine-*-linux-x86_64.tar.xz -C ~/.local/opt
+
+# 直接运行（或将 ~/.local/opt/offix-wine/bin 加入 PATH）
+~/.local/opt/offix-wine/bin/wine --version
+~/.local/opt/offix-wine/bin/winecfg
+~/.local/opt/offix-wine/bin/wine app.exe
+```
+
+宿主系统需具备常见运行库：Wayland（`libwayland-client`、`libwayland-egl`、`libxkbcommon`、`libxkbregistry`）、X11（`libX11`、`libXext`）、GnuTLS、FreeType、Fontconfig、HarfBuzz subset（`libharfbuzz-subset0`）、Vulkan/OpenGL 与 PulseAudio/ALSA。
+
+> 说明：由于已移除 Gecko/Mono 自动下载，如需在前缀中使用 MSHTML/Gecko，请显式配置 `HKLM\Software\Wine\MSHTML\<ver>\GeckoPath`（或放置于受支持的本地目录）。
+
 ## 从源码构建（WoW64）
 
 目标平台：`x86_64` Linux（已在 **Ubuntu 26.04 LTS** 实测）。若在 [Offix](https://github.com/Jinhao0113/offix) 主仓库中构建，建议直接运行 `./scripts/build-wine.sh`（自动完成依赖校验、`libxkbregistry-dev` 本地 sysroot 回退与 PE 导出/资源校验）。

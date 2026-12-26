@@ -34,6 +34,30 @@ All changes live directly as git commits on top of `wine-12.0-rc3` (no external 
 
 See [documentation/CHANGES-OFFIX.md](documentation/CHANGES-OFFIX.md) for the full subsystem breakdown and commit map.
 
+## Prebuilt Releases (Standalone Install)
+
+Prebuilt, stripped, relocatable WoW64 (`i386,x86_64`) builds for `x86_64` Linux (built on Ubuntu 24.04, compatible with glibc >= 2.39 such as Ubuntu 24.04+/26.04+, Debian 13+, Fedora 40+, and Arch) are published via GitHub Actions:
+
+- Download: <https://github.com/Jinhao0113/offix-wine/releases/latest>
+
+```bash
+# Verify integrity
+sha256sum -c SHA256SUMS.txt
+
+# Extract anywhere (fully relocatable)
+mkdir -p ~/.local/opt
+tar -xJf offix-wine-*-linux-x86_64.tar.xz -C ~/.local/opt
+
+# Run directly (or add ~/.local/opt/offix-wine/bin to PATH)
+~/.local/opt/offix-wine/bin/wine --version
+~/.local/opt/offix-wine/bin/winecfg
+~/.local/opt/offix-wine/bin/wine app.exe
+```
+
+Runtime libraries expected on the host system: Wayland (`libwayland-client`, `libwayland-egl`, `libxkbcommon`, `libxkbregistry`), X11 (`libX11`, `libXext`), GnuTLS, FreeType, Fontconfig, HarfBuzz subset (`libharfbuzz-subset0`), Vulkan/OpenGL, and PulseAudio/ALSA.
+
+> Note: Because automatic Gecko/Mono downloading is removed, prefixes requiring MSHTML/Gecko must explicitly configure `HKLM\Software\Wine\MSHTML\<ver>\GeckoPath` (or place Gecko in a supported local directory).
+
 ## Building from Source (WoW64)
 
 Target platform: `x86_64` Linux (tested on **Ubuntu 26.04 LTS**). If building inside the [Offix](https://github.com/Jinhao0113/offix) superproject, prefer running `./scripts/build-wine.sh` from the repository root, which handles configure checks, `libxkbregistry-dev` sysroot fallback, and PE export/resource verification automatically.
