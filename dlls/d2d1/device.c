@@ -3650,7 +3650,7 @@ static BOOL d2d_device_context_draw_custom_effect(struct d2d_device_context *con
     ID3D11Buffer *ps_cb = NULL;
     ID3D11SamplerState **sampler;
     ID2D1Image *input0 = NULL;
-    IUnknown *saved_target = NULL;
+    ID2D1Image *saved_target = NULL;
     D2D1_DRAWING_STATE_DESCRIPTION1 saved_state;
     D2D1_RECT_F stack_clips[16], *saved_clips = NULL;
     size_t saved_clip_count = 0;
@@ -3811,7 +3811,7 @@ static BOOL d2d_device_context_draw_custom_effect(struct d2d_device_context *con
         d2d_device_context_resolve_msaa(context);
 
         saved_target = context->target.object;
-        IUnknown_AddRef(saved_target);
+        ID2D1Image_AddRef(saved_target);
         saved_state = context->drawing_state;
         saved_clip_count = context->clip_stack.count;
         if (saved_clip_count > 0)
@@ -3820,7 +3820,7 @@ static BOOL d2d_device_context_draw_custom_effect(struct d2d_device_context *con
                     : malloc(saved_clip_count * sizeof(*saved_clips));
             if (!saved_clips)
             {
-                IUnknown_Release(saved_target);
+                ID2D1Image_Release(saved_target);
                 saved_target = NULL;
                 goto done;
             }
@@ -3843,8 +3843,8 @@ static BOOL d2d_device_context_draw_custom_effect(struct d2d_device_context *con
                 depth + 1, 1.0f);
 
         d2d_device_context_resolve_msaa(context);
-        d2d_device_context_SetTarget(&context->ID2D1DeviceContext6_iface, (ID2D1Image *)saved_target);
-        IUnknown_Release(saved_target);
+        d2d_device_context_SetTarget(&context->ID2D1DeviceContext6_iface, saved_target);
+        ID2D1Image_Release(saved_target);
         saved_target = NULL;
 
         context->drawing_state = saved_state;
@@ -3987,7 +3987,7 @@ static BOOL d2d_device_context_draw_custom_effect(struct d2d_device_context *con
 
 done:
     if (saved_target)
-        IUnknown_Release(saved_target);
+        ID2D1Image_Release(saved_target);
     if (saved_clips && saved_clips != stack_clips)
         free(saved_clips);
     if (input0)
