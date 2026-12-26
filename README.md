@@ -12,13 +12,15 @@ All changes live directly as git commits on top of `wine-12.0-rc3` (no external 
 
 - **Native Wayland display (`winewayland.drv`)**:
   - Default driver order changed to `mac,wayland,x11` (`programs/explorer/desktop.c`).
-  - Win32 child `client_surface` and popup `wl_subsurface` Z-order restacking (fixing Excel grids and Ribbon dropdowns), owned modal `xdg_toplevel_set_parent`, borderless Office framing (`dwmapi`), and maximize/restore geometry sync.
+  - Win32 child `client_surface` and popup `wl_subsurface` Z-order restacking (fixing Excel grids, Ribbon dropdowns, and layered child clipping/stacking alongside `server/window.c`), pointer cursor restoration on pointer enter/leave, owned modal `xdg_toplevel_set_parent`, borderless Office framing (`dwmapi`), and maximize/restore geometry sync.
   - Per-app desktop `app_id` mapping, `zxdg_exporter_v2` transient parent handles for native `xdg-desktop-portal` file dialogs (`comdlg32/host_dialog.c`), `xdg_activation_v1` focus handoff, fractional/integer HiDPI (`wp_fractional_scale_v1` + `wp_viewporter`), `zwp_text_input_v3` IME + `msctf` TSF caret tracking, headless/DPMS output fallback, and multi-MIME clipboard support.
-- **Dual Desktop UI Theme Engine**:
-  - Shared theme engine (`include/wine/modern_ui.h`) with switchable **Windows 10 Classic** (`win10`) and **Linux GNOME / Adwaita Light** (`gnome`) styles across `uxtheme`, `win32u/defwnd.c`, `user32`, `comctl32`, `comctl32_v6`, `credui`, `shell32`, `wineboot`, and `winecfg` (plus `po/zh_CN.po` translations).
-  - Persistent display backend selector (`Wayland` / `Auto` / `X11`), UI style switcher, and Direct2D antialiasing controls inside `winecfg`.
+  - Cross-process remote window surface blit (`WM_WINE_REMOTE_BLIT` in `win32u/dce.c`), owner-chain icon lookup (`win32u/{window,defwnd}.c`), dynamic tooltip text buffers (`comctl32/tooltips.c`), and `xul.dll` `VirtualQuery` >32 MB stack clamp (`mshtml/nsembed.c`).
+- **Dual Desktop UI Theme Engine (Light & Dark Modes)**:
+  - Shared theme engine (`include/wine/modern_ui.h`) with switchable **Windows 10 Classic** (`win10`) and **Linux GNOME / Adwaita** (`gnome`) styles in both **Light** and **Dark** color modes (`WINE_UI_STYLE`, `WINE_DARK_MODE`, or `AppsUseLightTheme`).
+  - Full dark-mode stack: `DWMWA_USE_IMMERSIVE_DARK_MODE` (`19`/`20` in `dwmapi`), UxTheme `DarkMode_Explorer` / `__DarkMode` alias classes and dark ordinals (`133`/`135`/`136`/`137`), dark non-client frames/titlebars/menus (`win32u/{defwnd,menu}.c`), dark scrollbars (`uxtheme/scrollbar.c`, `user32/scroll.c`), and dark controls across `user32`, `comctl32`, `comctl32_v6`, `credui`, `shell32`, `wineboot`, `winecfg` (plus `po/zh_CN.po` translations), and `notepad.exe` (with HiDPI font scaling).
+  - Persistent display backend selector (`Wayland` / `Auto` / `X11`), UI style switcher, live Light/Dark Color mode toggle (broadcasting `ImmersiveColorSet` and `WM_THEMECHANGED`), and Direct2D antialiasing controls inside `winecfg`.
 - **Typography, Direct2D/DXGI & Scientific Vector Rendering**:
-  - DirectWrite quarter-pixel subpixel glyph origin caching/rasterization (`dlls/dwrite`) and FreeType `FT_Outline_EmboldenXY` stem darkening + legacy `GASP_DOGRAY` bypass (`dlls/win32u/freetype.c`).
+  - DirectWrite quarter-pixel subpixel glyph origin caching/rasterization (`dlls/dwrite`), FreeType `FT_Outline_EmboldenXY` stem darkening + legacy `GASP_DOGRAY` bypass (`dlls/win32u/freetype.c`), and CR/LF control-character `.notdef` glyph suppression (`dlls/win32u/font.c`).
   - Direct2D HiDPI clip/units fixes, SVG root element, command-list/effect playback with custom vertex shaders & constant buffers, configurable shader / 4× MSAA antialiasing (`dlls/d2d1`), and flip-swapchain backbuffer copy preservation (`dlls/dxgi`).
   - HarfBuzz font subsetting (`dlls/fontsub`) for EMF-to-PDF export.
   - Root-cause GDI+/EMF+ fixes: `GdipTransformPoints` device-space `gdi_transform` mapping (`dlls/gdiplus/graphics.c`), EMF+ `auto_frame` bounds accumulation (`dlls/gdiplus/metafile.c`), and `TA_UPDATECP` text bounds (`dlls/gdi32/emfdc.c`) — eliminating double-scaling and clipped/shifted exports without native `GdiPlus.dll`.
@@ -65,7 +67,8 @@ make install
 
 | Environment Variable / Registry Key | Values / Purpose |
 |---|---|
-| `WINE_UI_STYLE` / `HKCU\Software\Wine\UI\Style` | `win10` (default, Windows 10 Classic) or `gnome` (Linux GNOME / Adwaita Light) |
+| `WINE_UI_STYLE` / `HKCU\Software\Wine\UI\Style` | `win10` (default, Windows 10 Classic) or `gnome` (Linux GNOME / Adwaita) |
+| `WINE_DARK_MODE` / `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme` | Color mode: `1`/`true`/`dark` (`AppsUseLightTheme=0`) for Dark Mode or `0`/`false`/`light` (`AppsUseLightTheme=1`) for Light Mode; live-toggleable in `winecfg` |
 | `WINE_D2D_AA_MODE` / `HKCU\Software\Wine\Direct2D\AntialiasMode` | `shader` (default), `msaa` (4× MSAA), `both`, or `off` (also supports `AppDefaults\<exe>\Direct2D`) |
 | `HKCU\Software\Wine\Drivers\Graphics` | Graphics driver order (`wayland`, `wayland,x11`, or `x11`; default `mac,wayland,x11`) |
 | `HKCU\Software\Wine\Drivers\DisplayBackend` | Persistent `winecfg` backend preference (`wayland`, `auto`, or `x11`) |

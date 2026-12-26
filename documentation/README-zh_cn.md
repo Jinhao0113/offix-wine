@@ -12,13 +12,15 @@
 
 - **原生 Wayland 显示驱动（`winewayland.drv`）**：
   - 默认图形驱动顺序调整为 `mac,wayland,x11`（`programs/explorer/desktop.c`）。
-  - 支持 Win32 子窗口 `client_surface` 与弹出菜单 `wl_subsurface` Z 序重排（修复 Excel 网格与 Ribbon 下拉框）、模态窗口 `xdg_toplevel_set_parent`、无边框 Office 外框裁剪（`dwmapi`）及最大化/还原几何同步。
+  - 支持 Win32 子窗口 `client_surface` 与弹出菜单 `wl_subsurface` Z 序重排（配合 `server/window.c` 修复 Excel 网格、Ribbon 下拉框及分层子窗口裁剪与叠放顺序）、指针进出时的光标恢复、模态窗口 `xdg_toplevel_set_parent`、无边框 Office 外框裁剪（`dwmapi`）及最大化/还原几何同步。
   - 支持按应用映射 `app_id`、通过 `zxdg_exporter_v2` 导出句柄供 `xdg-desktop-portal` 原生文件对话框挂载父窗口（`comdlg32/host_dialog.c`）、`xdg_activation_v1` 窗口激活、分数/整数 HiDPI（`wp_fractional_scale_v1` + `wp_viewporter`）、`zwp_text_input_v3` 输入法与 `msctf` TSF 光标跟随、无头/DPMS 输出回退及多 MIME 剪贴板。
-- **Windows 10 / GNOME 双套桌面 UI 主题引擎**：
-  - 共享主题引擎（`include/wine/modern_ui.h`），可在 **Windows 10 经典**（`win10`）与 **Linux GNOME / Adwaita 浅色**（`gnome`）之间切换，覆盖 `uxtheme`、`win32u/defwnd.c`、`user32`、`comctl32`、`comctl32_v6`、`credui`、`shell32`、`wineboot` 与 `winecfg`（含 `po/zh_CN.po` 汉化）。
-  - `winecfg` 内置显示后端（`Wayland` / `Auto` / `X11`）、UI 风格与 Direct2D 抗锯齿模式配置。
+  - 支持跨进程远程窗口表面 blit（`win32u/dce.c` 的 `WM_WINE_REMOTE_BLIT`）、沿 owner 链回退窗口图标（`win32u/{window,defwnd}.c`）、动态 tooltip 文本缓冲（`comctl32/tooltips.c`）以及 `xul.dll` `VirtualQuery` >32 MB 栈限制补丁（`mshtml/nsembed.c`）。
+- **Windows 10 / GNOME 双风格 UI 主题引擎（浅色 / 深色模式）**：
+  - 共享主题引擎（`include/wine/modern_ui.h`），可在 **Windows 10 经典**（`win10`）与 **Linux GNOME / Adwaita**（`gnome`）风格以及 **浅色 / 深色模式**（`WINE_UI_STYLE`、`WINE_DARK_MODE` 或 `AppsUseLightTheme`）之间切换。
+  - 完整深色栈：`dwmapi` 支持 `DWMWA_USE_IMMERSIVE_DARK_MODE`（`19`/`20`）、`uxtheme` 支持 `DarkMode_Explorer` / `__DarkMode` 别名类及深色序数（`133`/`135`/`136`/`137`）、`win32u/{defwnd,menu}.c` 深色非客户区边框/标题栏/菜单、`uxtheme/scrollbar.c` 与 `user32/scroll.c` 深色滚动条，以及覆盖 `user32`、`comctl32`、`comctl32_v6`、`credui`、`shell32`、`wineboot`、`winecfg`（含 `po/zh_CN.po` 汉化）与 `notepad.exe`（含 HiDPI 字体缩放）的深色适配。
+  - `winecfg` 内置显示后端（`Wayland` / `Auto` / `X11`）、UI 风格、颜色模式实时切换（广播 `ImmersiveColorSet` 与 `WM_THEMECHANGED`）及 Direct2D 抗锯齿模式配置。
 - **字体排版、Direct2D/DXGI 与科研矢量渲染**：
-  - `dlls/dwrite` 1/4 像素亚像素字形定位缓存与光栅化，`dlls/win32u/freetype.c` 支持 `FT_Outline_EmboldenXY` 笔画加粗并绕过旧版 `GASP_DOGRAY` 降级限制。
+  - `dlls/dwrite` 1/4 像素亚像素字形定位缓存与光栅化，`dlls/win32u/freetype.c` 支持 `FT_Outline_EmboldenXY` 笔画加粗并绕过旧版 `GASP_DOGRAY` 降级限制，`dlls/win32u/font.c` 抑制 CR/LF 控制字符的 `.notdef` 豆腐块。
   - `dlls/d2d1` 修复 HiDPI 裁剪/单位、补齐 SVG 根元素、命令列表/特效回放（含自定义特效顶点着色器与常量缓冲）、着色器解析与 4× MSAA 抗锯齿；`dlls/dxgi` 在 Flip 交换链后保留后缓冲拷贝。
   - `dlls/fontsub` 实现 HarfBuzz 字体子集化以支持 EMF 转 PDF。
   - GDI+/EMF+ 根因修复：`dlls/gdiplus/graphics.c` 在 `GdipTransformPoints` 中正确包含 `gdi_transform`、`dlls/gdiplus/metafile.c` 补全 EMF+ `auto_frame` 包围框累积、`dlls/gdi32/emfdc.c` 尊重 `TA_UPDATECP` 文本包围框——无需原生 `GdiPlus.dll` 即可消除双重缩放与导出偏移。
@@ -65,7 +67,8 @@ make install
 
 | 环境变量 / 注册表键 | 取值与用途 |
 |---|---|
-| `WINE_UI_STYLE` / `HKCU\Software\Wine\UI\Style` | `win10`（默认，Windows 10 经典）或 `gnome`（Linux GNOME / Adwaita 浅色） |
+| `WINE_UI_STYLE` / `HKCU\Software\Wine\UI\Style` | `win10`（默认，Windows 10 经典）或 `gnome`（Linux GNOME / Adwaita） |
+| `WINE_DARK_MODE` / `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme` | 颜色模式：`1`/`true`/`dark`（`AppsUseLightTheme=0`）为深色，`0`/`false`/`light`（`AppsUseLightTheme=1`）为浅色；支持在 `winecfg` 中实时切换 |
 | `WINE_D2D_AA_MODE` / `HKCU\Software\Wine\Direct2D\AntialiasMode` | `shader`（默认）、`msaa`（4× MSAA）、`both` 或 `off`（也支持 `AppDefaults\<exe>\Direct2D`） |
 | `HKCU\Software\Wine\Drivers\Graphics` | 图形驱动顺序（`wayland`、`wayland,x11` 或 `x11`；默认 `mac,wayland,x11`） |
 | `HKCU\Software\Wine\Drivers\DisplayBackend` | `winecfg` 持久化的显示后端偏好（`wayland`、`auto` 或 `x11`） |
